@@ -59,9 +59,12 @@ func NewRootCmd() *cobra.Command {
 
 A small relay is injected into the pod as an ephemeral container, so it shares
 the pod's network namespace and reaches UDP listeners bound to 127.0.0.1.
-Needs RBAC for patch on pods/ephemeralcontainers and create on pods/portforward.
-Ephemeral containers cannot be removed: the relay exits when idle and stays
-listed as terminated until the pod is replaced.`,
+For workload and service targets it follows the pods: a hot standby relay in a
+second pod takes over as soon as the current pod starts terminating.
+
+Needs RBAC for get/list/watch on pods, update on pods/ephemeralcontainers and
+create on pods/portforward. Ephemeral containers cannot be removed: the relay
+exits once unused and stays listed as terminated until the pod is replaced.`,
 		Example: `  kubectl udp-forward pod/coredns-abc 5353:53
   kubectl udp-forward -n game deploy/server :7777
   kubectl udp-forward svc/statsd 8125`,
@@ -75,7 +78,7 @@ listed as terminated until the pod is replaced.`,
 	fl.StringSliceVar(&o.addresses, "address", []string{"localhost"}, "local addresses to listen on (comma separated)")
 	fl.StringVar(&o.image, "image", defaultImage(), "relay image to inject")
 	fl.DurationVar(&o.idle, "idle-timeout", time.Minute, "close a UDP session after this long without traffic")
-	fl.DurationVar(&o.relayIdle, "relay-idle-exit", 10*time.Minute, "relay exits after this long with no sessions")
+	fl.DurationVar(&o.relayIdle, "relay-idle-exit", 10*time.Minute, "relay exits after this long with no forwarder connected")
 	fl.DurationVar(&o.podTimeout, "pod-running-timeout", time.Minute, "how long to wait for the pod and relay to be running")
 	fl.BoolVar(&o.ipv6, "ipv6", false, "reach the pod's [::1] instead of 127.0.0.1")
 	fl.BoolVar(&o.follow, "follow", true, "for workload and service targets, move to a replacement pod when the current one goes away")
