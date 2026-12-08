@@ -24,6 +24,16 @@ Release binaries are on the [releases page](https://github.com/Hexay/kubectl-udp
 3. Each local UDP source address gets its own stream. The stream starts with a 4-byte header (version, address family, target port), then carries datagrams framed as a 2-byte big-endian length plus payload (`internal/frame`).
 4. Sessions close after `--idle-timeout`. The relay exits after `--relay-idle-exit` with no sessions, and a later run reuses a relay that is still running.
 
+## Compared with krelay
+
+[krelay](https://github.com/knight42/krelay) (`kubectl relay`) starts a separate relay pod and sends UDP to the target's pod IP. Use it to reach cluster IPs and hostnames, or several targets at once. Use `udp-forward` when:
+
+- the UDP service listens on `127.0.0.1` inside the pod, which a separate pod cannot reach;
+- the namespace enforces Pod Security `restricted` (krelay needs `--patch` there);
+- you may port-forward but not create pods or jobs.
+
+krelay also works on Kata and gVisor and does not leave a terminated container in the pod spec.
+
 ## Requirements and limits
 
 - RBAC: `get` on pods, `patch` (update) on `pods/ephemeralcontainers`, `create` on `pods/portforward`.
