@@ -26,7 +26,7 @@ func startForwarder(t *testing.T, idle time.Duration) (addr net.Addr, opens *ato
 	}
 	opens = new(atomic.Int32)
 	f := &Forwarder{
-		Conn:   pc,
+		Conn:   pc.(*net.UDPConn),
 		Target: frame.Header{Family: frame.FamilyIPv4, Port: port},
 		Idle:   idle,
 		Log:    slog.New(slog.NewTextHandler(io.Discard, nil)),

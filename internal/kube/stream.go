@@ -113,7 +113,7 @@ func (p *PodStreams) dialer() (httpstream.Dialer, error) {
 	if cmdutil.PortForwardWebsockets.IsDisabled() {
 		return dialer, nil
 	}
-	tunnel, err := portforward.NewSPDYOverWebsocketDialerForStreaming(p.URL, p.Config)
+	tunnel, err := newTunnelDialer(p.URL, p.Config)
 	if err != nil {
 		return nil, err
 	}

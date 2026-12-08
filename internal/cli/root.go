@@ -45,6 +45,7 @@ type options struct {
 	relayIdle  time.Duration
 	podTimeout time.Duration
 	ipv6       bool
+	follow     bool
 	verbose    bool
 }
 
@@ -53,7 +54,7 @@ func NewRootCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:         "udp-forward TYPE/NAME [LOCAL_PORT:]REMOTE_PORT [...]",
 		Annotations: map[string]string{cobra.CommandDisplayNameAnnotation: "kubectl udp-forward"},
-		Short: "Forward local UDP ports to a pod",
+		Short:       "Forward local UDP ports to a pod",
 		Long: `Forward local UDP ports to a pod, like kubectl port-forward does for TCP.
 
 A small relay is injected into the pod as an ephemeral container, so it shares
@@ -77,8 +78,8 @@ listed as terminated until the pod is replaced.`,
 	fl.DurationVar(&o.relayIdle, "relay-idle-exit", 10*time.Minute, "relay exits after this long with no sessions")
 	fl.DurationVar(&o.podTimeout, "pod-running-timeout", time.Minute, "how long to wait for the pod and relay to be running")
 	fl.BoolVar(&o.ipv6, "ipv6", false, "reach the pod's [::1] instead of 127.0.0.1")
+	fl.BoolVar(&o.follow, "follow", true, "for workload and service targets, move to a replacement pod when the current one goes away")
 	fl.BoolVarP(&o.verbose, "verbose", "V", false, "log every session")
-	cmd.AddCommand(newRelayCmd())
 	return cmd
 }
 
@@ -133,23 +134,42 @@ func (o *options) run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	injector := &kube.Injector{Pods: cs.CoreV1().Pods(ns), Image: o.image, IdleExit: o.relayIdle, Timeout: o.podTimeout, Log: log}
-	relayPort, err := injector.Ensure(ctx, pod.Name)
-	if err != nil {
+	pods := cs.CoreV1().Pods(ns)
+	injector := &kube.Injector{Pods: pods, Image: o.image, IdleExit: o.relayIdle, Timeout: o.podTimeout, Log: log}
+	fol := &follower{
+		pods:    pods,
+		timeout: o.podTimeout,
+		log:     log,
+		notify:  func(p string) { fmt.Printf("Now forwarding to pod %s\n", p) },
+		connect: func(ctx context.Context, pod string) (streamOpener, error) {
+			port, err := injector.Ensure(ctx, pod)
+			if err != nil {
+				return nil, err
+			}
+			return &kube.PodStreams{Config: restConfig, URL: kube.PortForwardURL(cs.CoreV1().RESTClient(), ns, pod), Port: port}, nil
+		},
+	}
+	if _, isPod := obj.(*corev1.Pod); !isPod && o.follow {
+		_, sel, err := polymorphichelpers.SelectorsForObject(obj)
+		if err != nil {
+			return err
+		}
+		fol.selector = sel.String()
+	}
+	if err := fol.start(ctx, pod.Name); err != nil {
 		return err
 	}
-	streams := &kube.PodStreams{Config: restConfig, URL: kube.PortForwardURL(cs.CoreV1().RESTClient(), ns, pod.Name), Port: relayPort}
-	defer streams.Close()
+	defer fol.Close()
 
 	conns, err := o.listen(ports)
 	if err != nil {
 		return err
 	}
-	return o.serve(ctx, conns, streams, log)
+	return o.serve(ctx, conns, fol, log)
 }
 
 type boundPort struct {
-	conn   net.PacketConn
+	conn   *net.UDPConn
 	remote uint16
 }
 
@@ -176,13 +196,13 @@ func (o *options) listen(ports []portPair) ([]boundPort, error) {
 				local = uint16(conn.LocalAddr().(*net.UDPAddr).Port)
 			}
 			fmt.Printf("Forwarding from %s -> %d/udp\n", conn.LocalAddr(), p.Remote)
-			bound = append(bound, boundPort{conn, p.Remote})
+			bound = append(bound, boundPort{conn.(*net.UDPConn), p.Remote})
 		}
 	}
 	return bound, nil
 }
 
-func (o *options) serve(ctx context.Context, bound []boundPort, streams *kube.PodStreams, log *slog.Logger) error {
+func (o *options) serve(ctx context.Context, bound []boundPort, fol *follower, log *slog.Logger) error {
 	family := frame.FamilyIPv4
 	if o.ipv6 {
 		family = frame.FamilyIPv6
@@ -194,14 +214,18 @@ func (o *options) serve(ctx context.Context, bound []boundPort, streams *kube.Po
 		firstErr error
 		once     sync.Once
 	)
-	for _, b := range bound {
-		fw := &forward.Forwarder{Conn: b.conn, Open: streams.Open, Target: frame.Header{Family: family, Port: b.remote}, Idle: o.idle, Log: log}
+	run := func(f func(context.Context) error) {
 		wg.Go(func() {
-			if err := fw.Serve(ctx); err != nil {
+			if err := f(ctx); err != nil {
 				once.Do(func() { firstErr = err })
 				cancel()
 			}
 		})
+	}
+	run(fol.Run)
+	for _, b := range bound {
+		fw := &forward.Forwarder{Conn: b.conn, Open: fol.Open, Target: frame.Header{Family: family, Port: b.remote}, Idle: o.idle, Log: log}
+		run(fw.Serve)
 	}
 	wg.Wait()
 	return firstErr

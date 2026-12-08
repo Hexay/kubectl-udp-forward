@@ -20,21 +20,46 @@ type Relay struct {
 	// IdleExit stops the relay after this long with no flows, so the ephemeral
 	// container terminates instead of lingering. Zero means never.
 	IdleExit time.Duration
-	Log      *slog.Logger
+	// Drain keeps the relay serving after ctx ends (SIGTERM in a terminating
+	// pod) until it has had no flows for this long, so a forwarder still on the
+	// old pod can keep opening flows while it moves to a replacement. Zero
+	// stops at once.
+	Drain time.Duration
+	Log   *slog.Logger
 }
 
 func (r *Relay) Serve(ctx context.Context) error {
 	var (
 		mu     sync.Mutex
 		active int
+		wait   = r.IdleExit
 		idle   *time.Timer
 		flows  sync.WaitGroup
 	)
 	stop := func() { r.Listener.Close() }
-	if r.IdleExit > 0 {
-		idle = time.AfterFunc(r.IdleExit, stop)
+	// armIdle needs mu held and no active flows.
+	armIdle := func() {
+		switch {
+		case wait <= 0:
+		case idle == nil:
+			idle = time.AfterFunc(wait, stop)
+		default:
+			idle.Reset(wait)
+		}
 	}
-	ctxStop := context.AfterFunc(ctx, stop)
+	armIdle()
+	ctxStop := context.AfterFunc(ctx, func() {
+		if r.Drain <= 0 {
+			stop()
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		wait = r.Drain
+		if active == 0 {
+			armIdle()
+		}
+	})
 	defer ctxStop()
 	defer flows.Wait()
 
@@ -58,8 +83,8 @@ func (r *Relay) Serve(ctx context.Context) error {
 			}
 			mu.Lock()
 			active--
-			if active == 0 && idle != nil {
-				idle.Reset(r.IdleExit)
+			if active == 0 {
+				armIdle()
 			}
 			mu.Unlock()
 		})
@@ -70,7 +95,11 @@ func (r *Relay) Serve(ctx context.Context) error {
 // It returns nil when either side ends cleanly.
 func Handle(stream io.ReadWriteCloser) error {
 	defer stream.Close()
-	h, err := frame.ReadHeader(stream)
+	in := frame.NewReader(stream)
+	h, err := in.Header()
+	if errors.Is(err, io.EOF) {
+		return nil // a forwarder's keepalive flow, closed without a header
+	}
 	if err != nil {
 		return err
 	}
@@ -86,7 +115,7 @@ func Handle(stream io.ReadWriteCloser) error {
 	defer udp.Close()
 
 	done := make(chan error, 2)
-	go func() { done <- toUDP(stream, udp) }()
+	go func() { done <- toUDP(in, udp) }()
 	go func() { done <- fromUDP(udp, stream) }()
 	err = <-done
 	stream.Close()
@@ -98,30 +127,29 @@ func Handle(stream io.ReadWriteCloser) error {
 	return err
 }
 
-func toUDP(stream io.Reader, udp *net.UDPConn) error {
-	buf := make([]byte, frame.MaxDatagram)
+func toUDP(in *frame.Reader, udp *net.UDPConn) error {
 	for {
-		n, err := frame.ReadDatagram(stream, buf)
+		p, err := in.Next()
 		if err != nil {
 			return err
 		}
-		if _, err := udp.Write(buf[:n]); err != nil && !refused(err) {
+		if _, err := udp.Write(p); err != nil && !refused(err) {
 			return err
 		}
 	}
 }
 
 func fromUDP(udp *net.UDPConn, stream io.Writer) error {
-	buf := make([]byte, frame.MaxDatagram)
+	buf := make([]byte, frame.LenSize+frame.MaxDatagram)
 	for {
-		n, err := udp.Read(buf)
+		n, err := udp.Read(buf[frame.LenSize:])
 		if refused(err) {
 			continue
 		}
 		if err != nil {
 			return err
 		}
-		if err := frame.WriteDatagram(stream, buf[:n]); err != nil {
+		if _, err := stream.Write(frame.Encode(buf, n)); err != nil {
 			return err
 		}
 	}

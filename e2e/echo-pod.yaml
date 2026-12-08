@@ -33,3 +33,39 @@ spec:
       securityContext:
         allowPrivilegeEscalation: false
         capabilities: {drop: [ALL]}
+---
+# Same echo as a Deployment, for the rolling-update (follow) check.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-deploy
+  namespace: udpf-e2e
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: echo-deploy}
+  template:
+    metadata:
+      labels: {app: echo-deploy}
+    spec:
+      terminationGracePeriodSeconds: 5
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: echo
+          image: python:3.13-alpine
+          command:
+            - python3
+            - -c
+            - |
+              import socket
+              s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+              s.bind(("127.0.0.1", 5300))
+              while True:
+                  data, peer = s.recvfrom(65535)
+                  s.sendto(data, peer)
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}

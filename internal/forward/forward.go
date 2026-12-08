@@ -3,11 +3,13 @@
 package forward
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,7 +21,7 @@ import (
 type Opener func(ctx context.Context) (io.ReadWriteCloser, error)
 
 type Forwarder struct {
-	Conn   net.PacketConn
+	Conn   *net.UDPConn
 	Open   Opener
 	Target frame.Header
 	// Idle closes a session after this long with no datagrams either way.
@@ -27,12 +29,16 @@ type Forwarder struct {
 	Log  *slog.Logger
 }
 
-// queueLen bounds datagrams buffered while a session's stream is opening or
-// slow; beyond it datagrams are dropped, as UDP would.
-const queueLen = 256
+const (
+	// queueLen bounds datagrams buffered while a session's stream is opening
+	// or slow; beyond it datagrams are dropped, as UDP would.
+	queueLen = 256
+	// writeBuf batches queued frames into one stream write under load.
+	writeBuf = 32 << 10
+)
 
 type session struct {
-	out      chan []byte
+	out      chan *slab
 	lastSeen atomic.Int64
 	cancel   context.CancelFunc
 }
@@ -52,43 +58,44 @@ func (f *Forwarder) Serve(ctx context.Context) error {
 
 	var (
 		mu       sync.Mutex
-		sessions = map[string]*session{}
+		sessions = map[netip.AddrPort]*session{}
 	)
 	go f.reap(ctx, &mu, sessions)
 
 	buf := make([]byte, frame.MaxDatagram)
 	for {
-		n, peer, err := f.Conn.ReadFrom(buf)
+		n, peer, err := f.Conn.ReadFromUDPAddrPort(buf)
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
 			return err
 		}
-		key := peer.String()
 		mu.Lock()
-		s := sessions[key]
+		s := sessions[peer]
 		if s == nil {
 			s = f.start(ctx, peer, func(done *session) {
 				mu.Lock()
-				if sessions[key] == done {
-					delete(sessions, key)
+				if sessions[peer] == done {
+					delete(sessions, peer)
 				}
 				mu.Unlock()
 			})
-			sessions[key] = s
+			sessions[peer] = s
 		}
 		mu.Unlock()
 		s.touch()
+		sl := getSlab(buf[:n])
 		select {
-		case s.out <- append([]byte(nil), buf[:n]...):
+		case s.out <- sl:
 		default:
-			f.Log.Debug("queue full, dropping datagram", "peer", key)
+			putSlab(sl)
+			f.Log.Debug("queue full, dropping datagram", "peer", peer)
 		}
 	}
 }
 
-func (f *Forwarder) reap(ctx context.Context, mu *sync.Mutex, sessions map[string]*session) {
+func (f *Forwarder) reap(ctx context.Context, mu *sync.Mutex, sessions map[netip.AddrPort]*session) {
 	t := time.NewTicker(max(f.Idle/4, 10*time.Millisecond))
 	defer t.Stop()
 	for {
@@ -108,22 +115,23 @@ func (f *Forwarder) reap(ctx context.Context, mu *sync.Mutex, sessions map[strin
 	}
 }
 
-func (f *Forwarder) start(parent context.Context, peer net.Addr, onDone func(*session)) *session {
+func (f *Forwarder) start(parent context.Context, peer netip.AddrPort, onDone func(*session)) *session {
 	ctx, cancel := context.WithCancel(parent)
-	s := &session{out: make(chan []byte, queueLen), cancel: cancel}
+	s := &session{out: make(chan *slab, queueLen), cancel: cancel}
 	s.touch()
-	f.Log.Info("new udp session", "peer", peer.String())
+	f.Log.Info("new udp session", "peer", peer)
 	go func() {
 		defer onDone(s)
 		defer cancel()
 		if err := f.run(ctx, s, peer); err != nil && !errors.Is(err, io.EOF) {
-			f.Log.Warn("udp session ended", "peer", peer.String(), "err", err)
+			f.Log.Warn("udp session ended", "peer", peer, "err", err)
 		}
+		drain(s.out)
 	}()
 	return s
 }
 
-func (f *Forwarder) run(ctx context.Context, s *session, peer net.Addr) error {
+func (f *Forwarder) run(ctx context.Context, s *session, peer netip.AddrPort) error {
 	stream, err := f.Open(ctx)
 	if err != nil {
 		return err
@@ -137,30 +145,47 @@ func (f *Forwarder) run(ctx context.Context, s *session, peer net.Addr) error {
 	}
 	readErr := make(chan error, 1)
 	go func() {
-		buf := make([]byte, frame.MaxDatagram)
+		in := frame.NewReader(stream)
 		for {
-			n, err := frame.ReadDatagram(stream, buf)
+			p, err := in.Next()
 			if err != nil {
 				readErr <- err
 				return
 			}
 			s.touch()
-			if _, err := f.Conn.WriteTo(buf[:n], peer); err != nil {
+			if _, err := f.Conn.WriteToUDPAddrPort(p, peer); err != nil {
 				readErr <- err
 				return
 			}
 		}
 	}()
+	w := bufio.NewWriterSize(stream, writeBuf)
 	for {
 		select {
-		case p := <-s.out:
-			if err := frame.WriteDatagram(stream, p); err != nil {
+		case sl := <-s.out:
+			_, err := w.Write(sl.frame())
+			putSlab(sl)
+			if err == nil && len(s.out) == 0 {
+				err = w.Flush()
+			}
+			if err != nil {
 				return err
 			}
 		case err := <-readErr:
 			return err
 		case <-ctx.Done():
 			return nil
+		}
+	}
+}
+
+func drain(c chan *slab) {
+	for {
+		select {
+		case sl := <-c:
+			putSlab(sl)
+		default:
+			return
 		}
 	}
 }

@@ -1,44 +1,46 @@
 #!/usr/bin/env bash
-# End-to-end test on a throwaway kind cluster. Needs docker, kind, kubectl,
-# go and python3. KEEP=1 leaves the cluster up.
+# End-to-end test on kind. Needs docker, kind, kubectl, go and python3.
+# The cluster persists between runs; CLEAN=1 deletes it after.
 set -euo pipefail
-here=$(cd "$(dirname "$0")/.." && pwd)
-cluster=udp-fwd-e2e
-image=kubectl-udp-forward:e2e
+source "$(dirname "$0")/lib.sh"
+cluster=udpf-dev
 ns=udpf-e2e
-bin=$here/bin/kubectl-udp_forward
 log=$(mktemp)
 
 cleanup() {
+  local rc=$?
+  ((rc)) && { echo "FAIL: exit $rc; forwarder log, without session churn:"; grep -v "udp session" "$log" | tail -n 30; }
   [[ -n ${fwd:-} ]] && kill "$fwd" 2>/dev/null || true
-  [[ ${KEEP:-} == 1 ]] || kind delete cluster --name "$cluster" >/dev/null 2>&1 || true
+  [[ ${CLEAN:-} == 1 ]] && delete_cluster "$cluster"
+  true
 }
 trap cleanup EXIT
 
-kind get clusters | grep -qx "$cluster" ||
-  kind create cluster --name "$cluster" --config "$here/e2e/kind-config.yaml" --wait 600s
-kubectl config use-context "kind-$cluster" >/dev/null
-docker build -q -t "$image" "$here" >/dev/null
-kind load docker-image "$image" --name "$cluster"
-(cd "$here" && go build -o "$bin" ./cmd/kubectl-udp_forward)
+timed cluster ensure_cluster "$cluster"
+image=$(timed "build+load relay" load_image "$cluster" udp-forward-relay ./cmd/udp-forward-relay)
+timed "build plugin" build_plugin
+timed "echo pods" bash -c "kubectl apply -f '$here/e2e/echo-pod.yaml' >/dev/null &&
+  kubectl -n $ns wait --for=condition=Ready pod/echo --timeout=180s >/dev/null &&
+  kubectl -n $ns rollout status deploy/echo-deploy --timeout=180s >/dev/null"
 
-kubectl apply -f "$here/e2e/echo-pod.yaml" >/dev/null
-kubectl -n "$ns" wait --for=condition=Ready pod/echo --timeout=180s >/dev/null
+stop_forward() { kill "$fwd"; wait "$fwd" 2>/dev/null || true; }
+relays() { kubectl -n "$ns" get pod echo -o jsonpath='{.spec.ephemeralContainers[*].name}' | wc -w; }
 
-forward() {
-  "$bin" -n "$ns" pod/echo 15300:5300 --image "$image" -V >"$log" 2>&1 &
-  fwd=$!
-  for _ in $(seq 60); do grep -q "Forwarding from" "$log" && return; sleep 1; done
-  cat "$log"; echo "FAIL: forwarder did not start"; exit 1
-}
-
-forward
+timed "forward up" start_forward "$log" -n "$ns" pod/echo 15300:5300 --image "$image" -V
 python3 "$here/e2e/client.py" 15300
-kill "$fwd"; wait "$fwd" 2>/dev/null || true
+stop_forward
 
-forward
+before=$(relays)
+start_forward "$log" -n "$ns" pod/echo 15300:5300 --image "$image" -V
 python3 "$here/e2e/client.py" 15300 | head -1
-relays=$(kubectl -n "$ns" get pod echo -o jsonpath='{.spec.ephemeralContainers[*].name}' | wc -w)
-[[ $relays == 1 ]] || { echo "FAIL: expected the second run to reuse the relay, found $relays"; exit 1; }
+[[ $(relays) == "$before" ]] || { echo "FAIL: second run injected a relay instead of reusing the running one"; exit 1; }
 echo "PASS reuse: second run reused the running relay"
+stop_forward
+
+start_forward "$log" -n "$ns" deploy/echo-deploy 15301:5300 --image "$image" -V
+python3 "$here/e2e/follow_check.py" 15301 "$log" 180 &
+check=$!
+sleep 1
+kubectl -n "$ns" rollout restart deploy/echo-deploy >/dev/null
+wait "$check"
 echo "PASS: all e2e checks"
