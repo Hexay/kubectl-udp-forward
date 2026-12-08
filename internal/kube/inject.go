@@ -1,0 +1,169 @@
+// Package kube talks to the cluster: it injects the relay as an ephemeral
+// container and opens port-forward streams to it.
+package kube
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/rand/v2"
+	"strconv"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
+	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
+	"k8s.io/client-go/util/retry"
+	"k8s.io/utils/ptr"
+)
+
+const (
+	NamePrefix   = "udp-forward-"
+	listenPrefix = "--listen=127.0.0.1:"
+	// Port range for the relay's loopback TCP listener; collisions retry.
+	minPort, portSpan = 20000, 40000
+	attempts          = 3
+)
+
+var errExited = errors.New("relay container exited")
+
+type Injector struct {
+	Pods     corev1client.PodInterface
+	Image    string
+	IdleExit time.Duration
+	Timeout  time.Duration
+	Log      *slog.Logger
+}
+
+// Ensure returns the loopback TCP port of a running relay in the pod. It
+// reuses one started by an earlier run with the same image, or injects a new
+// ephemeral container. Ephemeral containers cannot be removed, so each
+// injection leaves a terminated container in the pod spec once it idles out.
+func (in *Injector) Ensure(ctx context.Context, podName string) (int, error) {
+	pod, err := in.Pods.Get(ctx, podName, metav1.GetOptions{})
+	if err != nil {
+		return 0, err
+	}
+	if pod.Status.Phase != corev1.PodRunning {
+		return 0, fmt.Errorf("pod %s is %s, not Running", podName, pod.Status.Phase)
+	}
+	if port, name, ok := RunningRelay(pod, in.Image); ok {
+		in.Log.Info("reusing relay", "container", name, "port", port)
+		return port, nil
+	}
+	for i := range attempts {
+		port := minPort + rand.IntN(portSpan)
+		name := NamePrefix + strconv.FormatUint(rand.Uint64()%(36*36*36*36*36), 36)
+		in.Log.Info("injecting relay", "container", name, "image", in.Image, "port", port)
+		if err := in.add(ctx, podName, RelayContainer(name, in.Image, port, in.IdleExit)); err != nil {
+			return 0, fmt.Errorf("adding ephemeral container (needs patch on pods/ephemeralcontainers): %w", err)
+		}
+		err := in.waitRunning(ctx, podName, name)
+		if err == nil {
+			return port, nil
+		}
+		if !errors.Is(err, errExited) || i == attempts-1 {
+			return 0, err
+		}
+		in.Log.Warn("relay exited, retrying on another port", "err", err)
+	}
+	panic("unreachable")
+}
+
+func (in *Injector) add(ctx context.Context, podName string, c corev1.EphemeralContainer) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		pod, err := in.Pods.Get(ctx, podName, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		pod.Spec.EphemeralContainers = append(pod.Spec.EphemeralContainers, c)
+		_, err = in.Pods.UpdateEphemeralContainers(ctx, podName, pod, metav1.UpdateOptions{})
+		return err
+	})
+}
+
+func (in *Injector) waitRunning(ctx context.Context, podName, name string) error {
+	var last error
+	err := wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, in.Timeout, true, func(ctx context.Context) (bool, error) {
+		pod, err := in.Pods.Get(ctx, podName, metav1.GetOptions{})
+		if err != nil {
+			return false, err
+		}
+		done, err := containerState(pod, name)
+		last = err
+		return done, err
+	})
+	if wait.Interrupted(err) {
+		return fmt.Errorf("relay container %s not running after %s (last: %v)", name, in.Timeout, last)
+	}
+	return err
+}
+
+// containerState reports whether the named ephemeral container is running,
+// or a terminal error if it exited or cannot start.
+func containerState(pod *corev1.Pod, name string) (bool, error) {
+	for _, st := range pod.Status.EphemeralContainerStatuses {
+		if st.Name != name {
+			continue
+		}
+		switch {
+		case st.State.Running != nil:
+			return true, nil
+		case st.State.Terminated != nil:
+			t := st.State.Terminated
+			return false, fmt.Errorf("%w (code %d, %s): %s", errExited, t.ExitCode, t.Reason, t.Message)
+		case st.State.Waiting != nil && fatalWaiting[st.State.Waiting.Reason]:
+			return false, fmt.Errorf("relay container %s: %s: %s", name, st.State.Waiting.Reason, st.State.Waiting.Message)
+		}
+	}
+	return false, nil
+}
+
+var fatalWaiting = map[string]bool{
+	"ErrImagePull": true, "ImagePullBackOff": true, "InvalidImageName": true,
+	"CreateContainerConfigError": true, "CreateContainerError": true,
+}
+
+// RunningRelay finds a running relay container with the given image and the
+// port it listens on.
+func RunningRelay(pod *corev1.Pod, image string) (port int, name string, ok bool) {
+	specs := map[string]corev1.EphemeralContainer{}
+	for _, c := range pod.Spec.EphemeralContainers {
+		specs[c.Name] = c
+	}
+	for _, st := range pod.Status.EphemeralContainerStatuses {
+		c, found := specs[st.Name]
+		if !found || st.State.Running == nil || !strings.HasPrefix(st.Name, NamePrefix) || c.Image != image {
+			continue
+		}
+		for _, a := range c.Args {
+			if p, err := strconv.Atoi(strings.TrimPrefix(a, listenPrefix)); err == nil && strings.HasPrefix(a, listenPrefix) {
+				return p, st.Name, true
+			}
+		}
+	}
+	return 0, "", false
+}
+
+// RelayContainer is the ephemeral container spec; its security context passes
+// Pod Security "restricted".
+func RelayContainer(name, image string, port int, idleExit time.Duration) corev1.EphemeralContainer {
+	return corev1.EphemeralContainer{EphemeralContainerCommon: corev1.EphemeralContainerCommon{
+		Name:            name,
+		Image:           image,
+		ImagePullPolicy: corev1.PullIfNotPresent,
+		Args:            []string{"relay", listenPrefix + strconv.Itoa(port), "--idle-exit=" + idleExit.String()},
+		SecurityContext: &corev1.SecurityContext{
+			RunAsNonRoot:             ptr.To(true),
+			RunAsUser:                ptr.To[int64](65532),
+			RunAsGroup:               ptr.To[int64](65532),
+			AllowPrivilegeEscalation: ptr.To(false),
+			ReadOnlyRootFilesystem:   ptr.To(true),
+			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+			SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+		},
+	}}
+}

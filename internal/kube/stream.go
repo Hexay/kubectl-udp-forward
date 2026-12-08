@@ -1,0 +1,158 @@
+package kube
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/portforward"
+	"k8s.io/client-go/transport/spdy"
+	cmdutil "k8s.io/kubectl/pkg/cmd/util"
+	"k8s.io/streaming/pkg/httpstream"
+)
+
+// PodStreams opens port-forward streams to one TCP port of a pod over a shared
+// connection, redialling it if it drops. Streams are opened exactly as
+// kubectl port-forward opens them (client-go handleConnection).
+type PodStreams struct {
+	Config *rest.Config
+	URL    *url.URL
+	Port   int
+
+	mu     sync.Mutex
+	conn   httpstream.Connection
+	nextID atomic.Int32
+}
+
+func PortForwardURL(client rest.Interface, namespace, pod string) *url.URL {
+	return client.Post().Resource("pods").Namespace(namespace).Name(pod).SubResource("portforward").URL()
+}
+
+func (p *PodStreams) Close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.conn != nil {
+		p.conn.Close()
+		p.conn = nil
+	}
+}
+
+// Open implements forward.Opener.
+func (p *PodStreams) Open(ctx context.Context) (io.ReadWriteCloser, error) {
+	conn, err := p.connection()
+	if err != nil {
+		return nil, err
+	}
+	headers := http.Header{}
+	headers.Set(corev1.StreamType, corev1.StreamTypeError)
+	headers.Set(corev1.PortHeader, strconv.Itoa(p.Port))
+	headers.Set(corev1.PortForwardRequestIDHeader, strconv.Itoa(int(p.nextID.Add(1))))
+	errStream, err := conn.CreateStream(headers)
+	if err != nil {
+		return nil, fmt.Errorf("creating error stream: %w", err)
+	}
+	errStream.Close()
+	remoteErr := make(chan string, 1)
+	go func() {
+		msg, _ := io.ReadAll(errStream)
+		remoteErr <- string(msg)
+	}()
+
+	headers.Set(corev1.StreamType, corev1.StreamTypeData)
+	data, err := conn.CreateStream(headers)
+	if err != nil {
+		conn.RemoveStreams(errStream)
+		return nil, fmt.Errorf("creating data stream: %w", err)
+	}
+	return &podStream{conn: conn, data: data, errs: errStream, remoteErr: remoteErr}, nil
+}
+
+func (p *PodStreams) connection() (httpstream.Connection, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.conn != nil {
+		select {
+		case <-p.conn.CloseChan():
+			p.conn = nil
+		default:
+			return p.conn, nil
+		}
+	}
+	dialer, err := p.dialer()
+	if err != nil {
+		return nil, err
+	}
+	conn, protocol, err := dialer.Dial(portforward.PortForwardProtocolV1Name)
+	if err != nil {
+		return nil, fmt.Errorf("port-forward upgrade: %w", err)
+	}
+	if protocol != portforward.PortForwardProtocolV1Name {
+		conn.Close()
+		return nil, fmt.Errorf("server negotiated %q, want %q", protocol, portforward.PortForwardProtocolV1Name)
+	}
+	p.conn = conn
+	return conn, nil
+}
+
+// dialer mirrors kubectl's createDialer: WebSocket tunnelling first, SPDY on
+// upgrade failure, honouring KUBECTL_PORT_FORWARD_WEBSOCKETS=false.
+func (p *PodStreams) dialer() (httpstream.Dialer, error) {
+	transport, upgrader, err := spdy.RoundTripperFor(p.Config)
+	if err != nil {
+		return nil, err
+	}
+	dialer := spdy.NewDialerForStreaming(upgrader, &http.Client{Transport: transport}, http.MethodPost, p.URL)
+	if cmdutil.PortForwardWebsockets.IsDisabled() {
+		return dialer, nil
+	}
+	tunnel, err := portforward.NewSPDYOverWebsocketDialerForStreaming(p.URL, p.Config)
+	if err != nil {
+		return nil, err
+	}
+	return portforward.NewFallbackDialerForStreaming(tunnel, dialer, func(err error) bool {
+		return httpstream.IsUpgradeFailure(err) || httpstream.IsHTTPSProxyError(err)
+	}), nil
+}
+
+type podStream struct {
+	conn      httpstream.Connection
+	data      httpstream.Stream
+	errs      httpstream.Stream
+	remoteErr chan string
+	closeOnce sync.Once
+}
+
+func (s *podStream) Write(b []byte) (int, error) { return s.data.Write(b) }
+
+// Read surfaces the kubelet/runtime error (e.g. relay port refused) instead of
+// a bare EOF when the data stream ends because of one.
+func (s *podStream) Read(b []byte) (int, error) {
+	n, err := s.data.Read(b)
+	if err == nil {
+		return n, nil
+	}
+	select {
+	case msg := <-s.remoteErr:
+		if msg != "" {
+			return n, fmt.Errorf("pod: %s", msg)
+		}
+	case <-time.After(time.Second):
+	}
+	return n, err
+}
+
+func (s *podStream) Close() error {
+	s.closeOnce.Do(func() {
+		s.data.Reset()
+		s.conn.RemoveStreams(s.data, s.errs)
+	})
+	return nil
+}
