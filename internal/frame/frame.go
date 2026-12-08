@@ -5,6 +5,7 @@
 package frame
 
 import (
+	"bufio"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -14,9 +15,14 @@ import (
 const (
 	Version     = 1
 	MaxDatagram = 65535
+	// LenSize is the frame prefix; senders read UDP into buf[LenSize:] and
+	// call Encode, so a frame is built without copying the payload.
+	LenSize = 2
 
 	FamilyIPv4 byte = 4
 	FamilyIPv6 byte = 6
+
+	readBufSize = 32 << 10
 )
 
 // Header selects the loopback UDP port the relay dials inside the pod.
@@ -52,33 +58,56 @@ func ReadHeader(r io.Reader) (Header, error) {
 	return h, nil
 }
 
-// WriteDatagram sends p as one frame in a single Write, so concurrent writers
-// that serialise per call never interleave frames.
-func WriteDatagram(w io.Writer, p []byte) error {
-	if len(p) > MaxDatagram {
-		return fmt.Errorf("datagram of %d bytes exceeds %d", len(p), MaxDatagram)
-	}
-	buf := make([]byte, 2+len(p))
-	binary.BigEndian.PutUint16(buf, uint16(len(p)))
-	copy(buf[2:], p)
-	_, err := w.Write(buf)
-	return err
+// Encode writes the length prefix for an n-byte payload already placed at
+// buf[LenSize:] and returns the whole frame.
+func Encode(buf []byte, n int) []byte {
+	binary.BigEndian.PutUint16(buf, uint16(n))
+	return buf[:LenSize+n]
 }
 
-// ReadDatagram reads one frame into buf, which must hold MaxDatagram bytes.
-func ReadDatagram(r io.Reader, buf []byte) (int, error) {
-	var l [2]byte
-	if _, err := io.ReadFull(r, l[:]); err != nil {
-		return 0, err
+// Reader yields datagrams from a framed stream without copying them when they
+// fit its buffer.
+type Reader struct {
+	br  *bufio.Reader
+	big []byte
+}
+
+// NewReader wraps r. The Reader must see the stream from after the Header:
+// read the Header through the Reader itself or before wrapping.
+func NewReader(r io.Reader) *Reader {
+	return &Reader{br: bufio.NewReaderSize(r, readBufSize)}
+}
+
+// Header reads the stream header through the Reader's buffer.
+func (r *Reader) Header() (Header, error) { return ReadHeader(r.br) }
+
+// Next returns the next datagram. The slice is valid until the next call.
+// A stream that ends between frames returns io.EOF.
+func (r *Reader) Next() ([]byte, error) {
+	l, err := r.br.Peek(LenSize)
+	if err != nil {
+		if errors.Is(err, io.EOF) && len(l) > 0 {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
 	}
-	n := int(binary.BigEndian.Uint16(l[:]))
-	if n > len(buf) {
-		return 0, fmt.Errorf("frame of %d bytes exceeds buffer of %d", n, len(buf))
+	n := int(binary.BigEndian.Uint16(l))
+	r.br.Discard(LenSize)
+	if n <= r.br.Size() {
+		p, err := r.br.Peek(n)
+		if err != nil {
+			return nil, unexpected(err)
+		}
+		r.br.Discard(n)
+		return p, nil
 	}
-	if _, err := io.ReadFull(r, buf[:n]); err != nil {
-		return 0, unexpected(err)
+	if r.big == nil {
+		r.big = make([]byte, MaxDatagram)
 	}
-	return n, nil
+	if _, err := io.ReadFull(r.br, r.big[:n]); err != nil {
+		return nil, unexpected(err)
+	}
+	return r.big[:n], nil
 }
 
 func unexpected(err error) error {

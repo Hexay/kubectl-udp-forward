@@ -39,7 +39,7 @@ krelay also works on Kata and gVisor and does not leave a terminated container i
 - RBAC: `get` on pods, `patch` (update) on `pods/ephemeralcontainers`, `create` on `pods/portforward`.
 - The relay's security context passes Pod Security `restricted`. Admission policies that allowlist images must allow the relay image, and air-gapped clusters need it mirrored.
 - Ephemeral containers cannot be removed. Each injected relay stays listed as terminated until the pod is replaced.
-- Not supported: Windows pods, static pods, and VM-isolated runtimes where the pod netns is not the workload's netns (Kata, gVisor).
+- Not supported: Windows pods, static pods, and sandboxed runtimes (gVisor, Kata). On gVisor the relay injects and runs, but the runtime's port-forward dials loopback in the host network namespace while the pod's sockets live in gVisor's own network stack, so plain TCP `kubectl port-forward` to a loopback listener fails the same way.
 - Traffic is UDP carried inside TCP through the apiserver, so there is head-of-line blocking like any port-forward.
 
 ## Develop

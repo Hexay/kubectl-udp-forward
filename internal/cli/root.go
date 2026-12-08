@@ -80,7 +80,6 @@ listed as terminated until the pod is replaced.`,
 	fl.BoolVar(&o.ipv6, "ipv6", false, "reach the pod's [::1] instead of 127.0.0.1")
 	fl.BoolVar(&o.follow, "follow", true, "for workload and service targets, move to a replacement pod when the current one goes away")
 	fl.BoolVarP(&o.verbose, "verbose", "V", false, "log every session")
-	cmd.AddCommand(newRelayCmd())
 	return cmd
 }
 
@@ -138,11 +137,10 @@ func (o *options) run(ctx context.Context, args []string) error {
 	pods := cs.CoreV1().Pods(ns)
 	injector := &kube.Injector{Pods: pods, Image: o.image, IdleExit: o.relayIdle, Timeout: o.podTimeout, Log: log}
 	fol := &follower{
-		pods:     pods,
-		interval: time.Second,
-		timeout:  o.podTimeout,
-		log:      log,
-		notify:   func(p string) { fmt.Printf("Now forwarding to pod %s\n", p) },
+		pods:    pods,
+		timeout: o.podTimeout,
+		log:     log,
+		notify:  func(p string) { fmt.Printf("Now forwarding to pod %s\n", p) },
 		connect: func(ctx context.Context, pod string) (streamOpener, error) {
 			port, err := injector.Ensure(ctx, pod)
 			if err != nil {
@@ -171,7 +169,7 @@ func (o *options) run(ctx context.Context, args []string) error {
 }
 
 type boundPort struct {
-	conn   net.PacketConn
+	conn   *net.UDPConn
 	remote uint16
 }
 
@@ -198,7 +196,7 @@ func (o *options) listen(ports []portPair) ([]boundPort, error) {
 				local = uint16(conn.LocalAddr().(*net.UDPAddr).Port)
 			}
 			fmt.Printf("Forwarding from %s -> %d/udp\n", conn.LocalAddr(), p.Remote)
-			bound = append(bound, boundPort{conn, p.Remote})
+			bound = append(bound, boundPort{conn.(*net.UDPConn), p.Remote})
 		}
 	}
 	return bound, nil

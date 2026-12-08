@@ -15,7 +15,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/apimachinery/pkg/watch"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
+	watchtools "k8s.io/client-go/tools/watch"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 )
@@ -86,18 +88,20 @@ func (in *Injector) add(ctx context.Context, podName string, c corev1.EphemeralC
 }
 
 func (in *Injector) waitRunning(ctx context.Context, podName, name string) error {
-	var last error
-	err := wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, in.Timeout, true, func(ctx context.Context) (bool, error) {
-		pod, err := in.Pods.Get(ctx, podName, metav1.GetOptions{})
-		if err != nil {
-			return false, err
+	ctx, cancel := context.WithTimeout(ctx, in.Timeout)
+	defer cancel()
+	_, err := watchtools.UntilWithSync(ctx, PodListWatch(in.Pods, podName, ""), &corev1.Pod{}, nil, func(e watch.Event) (bool, error) {
+		pod, ok := e.Object.(*corev1.Pod)
+		if !ok || pod.Name != podName {
+			return false, nil
 		}
-		done, err := containerState(pod, name)
-		last = err
-		return done, err
+		if e.Type == watch.Deleted {
+			return false, fmt.Errorf("pod %s was deleted", podName)
+		}
+		return containerState(pod, name)
 	})
-	if wait.Interrupted(err) {
-		return fmt.Errorf("relay container %s not running after %s (last: %v)", name, in.Timeout, last)
+	if wait.Interrupted(err) || errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("relay container %s not running after %s", name, in.Timeout)
 	}
 	return err
 }
@@ -155,7 +159,7 @@ func RelayContainer(name, image string, port int, idleExit time.Duration) corev1
 		Name:            name,
 		Image:           image,
 		ImagePullPolicy: corev1.PullIfNotPresent,
-		Args:            []string{"relay", listenPrefix + strconv.Itoa(port), "--idle-exit=" + idleExit.String()},
+		Args:            []string{listenPrefix + strconv.Itoa(port), "--idle-exit=" + idleExit.String()},
 		SecurityContext: &corev1.SecurityContext{
 			RunAsNonRoot:             ptr.To(true),
 			RunAsUser:                ptr.To[int64](65532),
