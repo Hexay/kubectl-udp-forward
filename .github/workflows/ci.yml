@@ -29,3 +29,4 @@ jobs:
           go-version-file: go.mod
       - run: go install sigs.k8s.io/kind@v0.33.0
       - run: e2e/kind.sh
+      - run: ROUNDS=5 e2e/bench-follow.sh

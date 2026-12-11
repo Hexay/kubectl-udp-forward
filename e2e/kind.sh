@@ -45,10 +45,13 @@ grep -q "nothing is listening on 127.0.0.1:5999/udp" "$log" || { echo "FAIL: no 
 echo "PASS unreachable: closed UDP port reported"
 stop_forward
 
-start_forward "$log" -n "$ns" deploy/echo-deploy 15301:5300 --image "$image" -V
+start_forward "$log" -n "$ns" deploy/echo-deploy 15301:5300 15305:5301/tcp --image "$image" -V
 python3 "$here/e2e/follow_check.py" 15301 "$log" 180 &
 check=$!
+python3 "$here/e2e/follow_tcp_check.py" 15305 "$log" 180 &
+tcp_check=$!
 sleep 1
 kubectl -n "$ns" rollout restart deploy/echo-deploy >/dev/null
 wait "$check"
+wait "$tcp_check"
 echo "PASS: all e2e checks"

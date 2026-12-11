@@ -134,13 +134,33 @@ func TestHandleTCP(t *testing.T) {
 	if err := in.Status(); err != nil {
 		t.Fatal(err)
 	}
+	// the client sends in frames, half-closes with an empty one, and still
+	// gets the whole echo and the server's own end mark
 	want := bytes.Repeat([]byte("stream "), 20000)
-	go client.Write(want)
-	got := make([]byte, len(want))
-	if _, err := io.ReadFull(in.Raw(), got); err != nil || !bytes.Equal(got, want) {
-		t.Fatalf("echo mismatch: %v", err)
+	go func() {
+		for rest := want; len(rest) > 0; {
+			n := min(len(rest), 9000)
+			buf := make([]byte, frame.LenSize+n)
+			copy(buf[frame.LenSize:], rest[:n])
+			client.Write(frame.Encode(buf, n))
+			rest = rest[n:]
+		}
+		client.Write([]byte{0, 0})
+	}()
+	var got []byte
+	for {
+		p, err := in.Next()
+		if err != nil {
+			t.Fatalf("after %d bytes: %v", len(got), err)
+		}
+		if len(p) == 0 {
+			break
+		}
+		got = append(got, p...)
 	}
-	client.Close()
+	if !bytes.Equal(got, want) {
+		t.Fatalf("echoed %d bytes, want %d", len(got), len(want))
+	}
 	if err := waitHandle(t, errc); err != nil {
 		t.Fatalf("Handle: %v", err)
 	}

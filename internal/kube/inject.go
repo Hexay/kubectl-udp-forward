@@ -47,9 +47,9 @@ type Probe func(ctx context.Context, port int) error
 const probeEvery = 100 * time.Millisecond
 
 // Ensure returns the loopback TCP port of a running relay in the pod. It
-// reuses one started by an earlier run with the same image, or injects a new
-// ephemeral container and waits until probe (optional) succeeds or the API
-// reports the container running, whichever is first. Ephemeral containers
+// reuses one started by another run with the same image, or injects a new
+// ephemeral container. A relay that is still starting is waited for until
+// probe (optional) succeeds or the API reports it running, whichever is first. Ephemeral containers
 // cannot be removed, so each injection leaves a terminated container in the
 // pod spec once it idles out.
 func (in *Injector) Ensure(ctx context.Context, podName string, probe Probe) (int, error) {
@@ -61,9 +61,19 @@ func (in *Injector) Ensure(ctx context.Context, podName string, probe Probe) (in
 	if ph := pod.Status.Phase; ph != corev1.PodRunning && (ph != corev1.PodPending || pod.Spec.NodeName == "") {
 		return 0, fmt.Errorf("pod %s is %s, not Running", podName, ph)
 	}
-	if port, name, ok := RunningRelay(pod, in.Image); ok {
+	wait := func(name string, port int) error {
+		var up func(context.Context) error
+		if probe != nil {
+			up = func(ctx context.Context) error { return probe(ctx, port) }
+		}
+		return in.waitRunning(ctx, podName, name, up)
+	}
+	if port, name, running, ok := LiveRelay(pod, in.Image); ok {
 		in.Log.Info("reusing relay", "container", name, "port", port)
-		return port, nil
+		// one that another run just injected may still be starting
+		if running || wait(name, port) == nil {
+			return port, nil
+		}
 	}
 	for i := range attempts {
 		port := minPort + rand.IntN(portSpan)
@@ -72,11 +82,7 @@ func (in *Injector) Ensure(ctx context.Context, podName string, probe Probe) (in
 		if err := in.add(ctx, podName, RelayContainer(name, in.Image, port, in.IdleExit)); err != nil {
 			return 0, fmt.Errorf("adding ephemeral container (needs patch on pods/ephemeralcontainers): %w", err)
 		}
-		var up func(context.Context) error
-		if probe != nil {
-			up = func(ctx context.Context) error { return probe(ctx, port) }
-		}
-		err := in.waitRunning(ctx, podName, name, up)
+		err := wait(name, port)
 		if err == nil {
 			return port, nil
 		}
@@ -163,25 +169,29 @@ var fatalWaiting = map[string]bool{
 	"CreateContainerConfigError": true, "CreateContainerError": true,
 }
 
-// RunningRelay finds a running relay container with the given image and the
-// port it listens on.
-func RunningRelay(pod *corev1.Pod, image string) (port int, name string, ok bool) {
-	specs := map[string]corev1.EphemeralContainer{}
-	for _, c := range pod.Spec.EphemeralContainers {
-		specs[c.Name] = c
-	}
+// LiveRelay finds a relay container with the given image that has not exited
+// and the port it listens on, preferring one the API reports running. A relay
+// can be serving before the API says so, hence running is reported apart.
+func LiveRelay(pod *corev1.Pod, image string) (port int, name string, running, ok bool) {
+	statuses := map[string]corev1.ContainerState{}
 	for _, st := range pod.Status.EphemeralContainerStatuses {
-		c, found := specs[st.Name]
-		if !found || st.State.Running == nil || !strings.HasPrefix(st.Name, NamePrefix) || c.Image != image {
+		statuses[st.Name] = st.State
+	}
+	for _, c := range pod.Spec.EphemeralContainers {
+		st := statuses[c.Name]
+		if !strings.HasPrefix(c.Name, NamePrefix) || c.Image != image || st.Terminated != nil || (ok && st.Running == nil) {
 			continue
 		}
 		for _, a := range c.Args {
 			if p, err := strconv.Atoi(strings.TrimPrefix(a, listenPrefix)); err == nil && strings.HasPrefix(a, listenPrefix) {
-				return p, st.Name, true
+				port, name, running, ok = p, c.Name, st.Running != nil, true
 			}
 		}
+		if running {
+			break
+		}
 	}
-	return 0, "", false
+	return port, name, running, ok
 }
 
 // RelayContainer is the ephemeral container spec; its security context passes

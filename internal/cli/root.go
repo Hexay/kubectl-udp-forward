@@ -164,6 +164,8 @@ func (o *options) run(ctx context.Context, args []string) error {
 			return err
 		}
 		fol.selector = sel.String()
+		_, isService := obj.(*corev1.Service)
+		fol.rollouts = !isService
 	}
 	if err := fol.start(ctx, pod.Name); err != nil {
 		return err

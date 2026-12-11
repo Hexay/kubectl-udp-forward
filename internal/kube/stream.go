@@ -164,29 +164,38 @@ type podStream struct {
 	errs      httpstream.Stream
 	remoteErr chan string
 	closeOnce sync.Once
+	// delivered is owned by the reading goroutine
+	delivered bool
 }
 
 func (s *podStream) Write(b []byte) (int, error) { return s.data.Write(b) }
 
 // Read surfaces the kubelet/runtime error (e.g. relay port refused) instead of
-// a bare EOF when the data stream ends because of one.
+// a bare EOF when the data stream ends because of one. The error arrives on
+// another stream, so it can trail the EOF; a stream that never delivered data
+// waits a moment for it. One that did has ended normally and does not wait,
+// or every TCP connection would close a second late.
 func (s *podStream) Read(b []byte) (int, error) {
 	n, err := s.data.Read(b)
+	if n > 0 {
+		s.delivered = true
+	}
 	if err == nil {
 		return n, nil
+	}
+	grace := time.Second
+	if s.delivered {
+		grace = 0
 	}
 	select {
 	case msg := <-s.remoteErr:
 		if msg != "" {
 			return n, fmt.Errorf("pod: %s", msg)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(grace):
 	}
 	return n, err
 }
-
-// CloseWrite half-closes the flow: the relay sees EOF and can still answer.
-func (s *podStream) CloseWrite() error { return s.data.Close() }
 
 func (s *podStream) Close() error {
 	s.closeOnce.Do(func() {

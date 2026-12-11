@@ -29,7 +29,8 @@ kubectl udp-forward deploy/app 5353:kube-dns.kube-system:53
   a warning naming the port.
 - **TCP on the same command.** A port ending in `/tcp` goes through the same
   relay, for DNS, HTTP/3 and other services that use both protocols on one
-  port. TCP forwards follow rolling updates too.
+  port. New TCP connections follow rolling updates too; connections open
+  during a switch are closed.
 - **Other hosts through the pod.** `LOCAL:HOST:PORT` sends to a service name or
   IP as seen from the pod, using its DNS and network identity.
 - **Pod Security `restricted` compatible.** The relay runs as non-root with no
@@ -110,10 +111,13 @@ supported.
    over SPDY when WebSocket is unavailable, exactly as kubectl does.
 3. Each local UDP peer gets its own stream. Datagrams are framed with a 2-byte
    length, so message boundaries are preserved. Each TCP connection gets its
-   own stream of raw bytes.
-4. A later run reuses a relay that is still running. The relay exits once no
+   own stream too, with an in-band end mark so that a half-close passes
+   through at once.
+4. Datagrams that arrive together are sent and received in batches on Linux
+   (`sendmmsg`, `recvmmsg`), which lowers CPU use under load.
+5. A later run reuses a relay that is still running. The relay exits once no
    forwarder has been connected for `--relay-idle-exit`.
-5. An idle UDP session holds about 30 KB across the plugin and the relay
+6. An idle UDP session holds about 30 KB across the plugin and the relay
    until `--idle-timeout` closes it. The relay's share counts against the
    pod's memory limit, which matters for clients that use a new source port
    per request, such as DNS resolvers.
@@ -126,13 +130,15 @@ is injected as soon as a pod is scheduled, before its own containers are up,
 and the plugin pings the relay directly instead of waiting for the API to
 report it running.
 
-Traffic moves to the standby when its pod is ready and on a newer revision
-than the current pod, when the current pod is marked for deletion or becomes
-unready, or when the current relay fails. On SIGTERM, a terminating pod's
+Traffic moves to the standby when the current pod is marked for deletion or
+becomes unready, or when the current relay fails. For a workload target it
+also moves as soon as the standby's pod is ready on a newer revision, without
+waiting for the old pod to go. A service target does not do that, because a
+service can front several workloads whose revisions are unrelated. On SIGTERM, a terminating pod's
 relay keeps accepting traffic until the forwarder has moved on, then exits.
 
 A rollout loses nothing when the new pod takes longer to become ready than
-its relay takes to start, which is about a second on an idle node. A pod that
+its relay takes to start. A pod that
 is ready at once, with no readiness probe, can be up before its relay; if the
 old pod's server also exits immediately on SIGTERM, datagrams sent in that
 window are lost. `e2e/bench-follow.sh` measures this worst case.
@@ -200,7 +206,7 @@ traffic must come from an existing pod's network identity.
 
 ```sh
 go test ./...
-e2e/kind.sh            # end-to-end on kind: loopback echo, framing, relay reuse, TCP, host targets, rolling update
+e2e/kind.sh            # end-to-end on kind: loopback echo, framing, relay reuse, TCP, host targets, rolling update (UDP and TCP)
 e2e/bench-cluster.sh   # throughput, latency, CPU and memory per process; PROFILE=1 adds profiles
 e2e/bench-follow.sh    # reply gap across repeated rolling restarts
 e2e/bench-path.sh      # instructions and allocations per datagram in our own code

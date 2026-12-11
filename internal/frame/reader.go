@@ -32,7 +32,7 @@ func (r *Reader) Header() (Header, error) { return ReadHeader(r) }
 
 func (r *Reader) Status() error { return ReadStatus(r) }
 
-// Raw is the unframed byte stream of a TCP flow.
+// Raw is the unframed byte stream after a Ping.
 func (r *Reader) Raw() io.Reader { return r }
 
 // Read drains the buffer, then reads through it for small p and straight

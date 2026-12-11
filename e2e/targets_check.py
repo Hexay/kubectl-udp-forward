@@ -5,6 +5,7 @@ DNS service on both UDP and TCP."""
 import socket
 import struct
 import sys
+import time
 
 echo_port, dns_port = int(sys.argv[1]), int(sys.argv[2])
 NAME = "kubernetes.default.svc.cluster.local"
@@ -46,6 +47,21 @@ with socket.create_connection(("127.0.0.1", echo_port), timeout=20) as s:
     if read_all(s) != payload:
         sys.exit("FAIL: TCP echo after half-close differs")
 print(f"PASS tcp: {len(payload)} bytes echoed after the client half-closed")
+
+# a short exchange must not wait on the forwarder to notice either close
+times = []
+for _ in range(20):
+    t = time.perf_counter()
+    with socket.create_connection(("127.0.0.1", echo_port), timeout=20) as s:
+        s.sendall(b"ping")
+        s.shutdown(socket.SHUT_WR)
+        if read_all(s) != b"ping":
+            sys.exit("FAIL: short TCP exchange differs")
+    times.append((time.perf_counter() - t) * 1000)
+times.sort()
+print(f"tcp connect+echo+close x20: p50 {times[10]:.1f} ms, max {times[-1]:.1f} ms")
+if times[10] > 250:
+    sys.exit("FAIL: a short TCP exchange takes too long to complete")
 
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
     s.settimeout(10)

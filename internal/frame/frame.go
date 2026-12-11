@@ -3,7 +3,7 @@
 // One stream carries one flow. The client opens it with a Header and the relay
 // answers with a status once it has dialled the target (at once for a Ping). A UDP flow then carries
 // datagrams both ways as a 2-byte big-endian length plus payload; a TCP flow
-// carries raw bytes.
+// carries its bytes in the same frames (see package duplex).
 package frame
 
 import (

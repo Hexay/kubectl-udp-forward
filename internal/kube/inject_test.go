@@ -30,16 +30,19 @@ func podWith(state corev1.ContainerState, image string) *corev1.Pod {
 	}
 }
 
-func TestRunningRelay(t *testing.T) {
+func TestLiveRelay(t *testing.T) {
 	running := corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
-	if port, _, ok := RunningRelay(podWith(running, img), img); !ok || port != 31337 {
+	if port, _, isRunning, ok := LiveRelay(podWith(running, img), img); !ok || !isRunning || port != 31337 {
 		t.Fatalf("got %d %v", port, ok)
 	}
-	if _, _, ok := RunningRelay(podWith(running, "other:2"), img); ok {
+	if _, _, _, ok := LiveRelay(podWith(running, "other:2"), img); ok {
 		t.Fatal("reused a relay with a different image")
 	}
 	done := corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}}
-	if _, _, ok := RunningRelay(podWith(done, img), img); ok {
+	if _, _, isRunning, ok := LiveRelay(podWith(corev1.ContainerState{}, img), img); !ok || isRunning {
+		t.Fatal("a relay with no status yet should be found as starting")
+	}
+	if _, _, _, ok := LiveRelay(podWith(done, img), img); ok {
 		t.Fatal("reused a terminated relay")
 	}
 }
@@ -106,7 +109,7 @@ func TestEnsureInjects(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, _ := cs.CoreV1().Pods("ns").Get(context.Background(), "p", metav1.GetOptions{})
-	if p, _, ok := RunningRelay(got, img); !ok || p != port {
+	if p, _, _, ok := LiveRelay(got, img); !ok || p != port {
 		t.Fatalf("relay not recorded: port %d, found %d %v", port, p, ok)
 	}
 	sc := got.Spec.EphemeralContainers[0].SecurityContext

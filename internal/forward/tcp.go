@@ -63,6 +63,6 @@ func (f *TCPForwarder) handle(ctx context.Context, c net.Conn) error {
 	if err := in.Status(); err != nil {
 		return err
 	}
-	duplex.Pipe(stream, in.Raw(), c)
+	duplex.Pipe(stream, in, c)
 	return nil
 }

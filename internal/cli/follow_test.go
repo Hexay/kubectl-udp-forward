@@ -197,6 +197,7 @@ func TestMovesToNewRevisionOnceReady(t *testing.T) {
 		return p
 	}
 	f, cs, r := newFollower(t, "app=echo", rev(readyPod("old", true), "v1", 1))
+	f.rollouts = true
 	ctx := t.Context()
 	run(t, f, cs)
 
@@ -214,6 +215,28 @@ func TestMovesToNewRevisionOnceReady(t *testing.T) {
 	if n := r.count("new"); n != 1 {
 		t.Fatalf("%d injections into the new pod, want the standby reused", n)
 	}
+}
+
+// A service can front several workloads, so a newer revision alone is no
+// reason to leave a healthy pod.
+func TestServiceTargetStaysUntilItsPodGoes(t *testing.T) {
+	rev := func(p *corev1.Pod, hash string, created int64) *corev1.Pod {
+		p.Labels["pod-template-hash"] = hash
+		p.CreationTimestamp = metav1.NewTime(time.Unix(created, 0))
+		return p
+	}
+	f, cs, r := newFollower(t, "app=echo", rev(readyPod("stable", true), "v1", 1))
+	ctx := t.Context()
+	run(t, f, cs)
+
+	cs.CoreV1().Pods("ns").Create(ctx, rev(readyPod("canary", true), "v2", 2), metav1.CreateOptions{})
+	eventually(t, "standby in the canary", func() bool { return r.count("canary") == 1 })
+	time.Sleep(50 * time.Millisecond)
+	if got := f.currentPod(); got != "stable" {
+		t.Fatalf("moved to %s while its pod was healthy", got)
+	}
+	cs.CoreV1().Pods("ns").Delete(ctx, "stable", metav1.DeleteOptions{})
+	eventually(t, "switch once the pod is gone", func() bool { return f.currentPod() == "canary" })
 }
 
 func TestReplacesDeadRelayInSamePod(t *testing.T) {

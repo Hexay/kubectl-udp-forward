@@ -7,12 +7,15 @@ metadata:
 ---
 # UDP echo on 127.0.0.1:5300 and TCP echo on 127.0.0.1:5301, loopback only:
 # unreachable from other pods, so only an in-netns relay can serve them.
+# It exits on SIGTERM at once, as most servers do, so the follow checks see
+# the real switch gap (PID 1 ignores the signal by default).
 apiVersion: v1
 kind: Pod
 metadata:
   name: echo
   namespace: udpf-e2e
 spec:
+  terminationGracePeriodSeconds: 5
   securityContext:
     runAsNonRoot: true
     runAsUser: 65532
@@ -24,7 +27,8 @@ spec:
         - python3
         - -c
         - |
-          import socket, socketserver, threading
+          import os, signal, socket, socketserver, threading
+          signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
           class Echo(socketserver.BaseRequestHandler):
               def handle(self):
                   while data := self.request.recv(65536):
@@ -41,7 +45,7 @@ spec:
         allowPrivilegeEscalation: false
         capabilities: {drop: [ALL]}
 ---
-# UDP echo as a Deployment, for the rolling-update (follow) check.
+# The same server as a Deployment, for the rolling-update (follow) checks.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -67,10 +71,15 @@ spec:
             - python3
             - -c
             - |
-              import os, signal, socket
-              # exit on SIGTERM at once, as most servers do, so the follow
-              # check sees the real switch gap (PID 1 ignores it by default)
+              import os, signal, socket, socketserver, threading
               signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+              class Echo(socketserver.BaseRequestHandler):
+                  def handle(self):
+                      while data := self.request.recv(65536):
+                          self.request.sendall(data)
+              socketserver.ThreadingTCPServer.allow_reuse_address = True
+              tcp = socketserver.ThreadingTCPServer(("127.0.0.1", 5301), Echo)
+              threading.Thread(target=tcp.serve_forever, daemon=True).start()
               s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
               s.bind(("127.0.0.1", 5300))
               while True:

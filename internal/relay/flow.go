@@ -44,7 +44,7 @@ func Handle(stream io.ReadWriteCloser) error {
 	}
 	defer target.Close()
 	if h.Proto == frame.TCP {
-		duplex.Pipe(stream, in.Raw(), target)
+		duplex.Pipe(stream, in, target)
 		return nil
 	}
 

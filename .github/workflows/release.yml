@@ -24,7 +24,7 @@ jobs:
           images: ghcr.io/hexay/kubectl-udp-forward
           tags: |
             type=ref,event=tag
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
       - uses: docker/build-push-action@v7
         with:
           context: .
