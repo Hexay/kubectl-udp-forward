@@ -48,6 +48,8 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # two tags on one commit (an rc promoted unchanged): build the pushed one
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
 
   krew:
     needs: [image, binaries]
