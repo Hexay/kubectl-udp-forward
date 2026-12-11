@@ -40,17 +40,26 @@ type Injector struct {
 	Log      *slog.Logger
 }
 
+// Probe reports whether a relay answers on the given loopback port of the pod.
+type Probe func(ctx context.Context, port int) error
+
+// probeEvery spaces out probes of a relay that is still starting.
+const probeEvery = 100 * time.Millisecond
+
 // Ensure returns the loopback TCP port of a running relay in the pod. It
 // reuses one started by an earlier run with the same image, or injects a new
-// ephemeral container. Ephemeral containers cannot be removed, so each
-// injection leaves a terminated container in the pod spec once it idles out.
-func (in *Injector) Ensure(ctx context.Context, podName string) (int, error) {
+// ephemeral container and waits until probe (optional) succeeds or the API
+// reports the container running, whichever is first. Ephemeral containers
+// cannot be removed, so each injection leaves a terminated container in the
+// pod spec once it idles out.
+func (in *Injector) Ensure(ctx context.Context, podName string, probe Probe) (int, error) {
 	pod, err := in.Pods.Get(ctx, podName, metav1.GetOptions{})
 	if err != nil {
 		return 0, err
 	}
-	if pod.Status.Phase != corev1.PodRunning {
-		return 0, fmt.Errorf("pod %s is %s, not Running", podName, pod.Status.Phase)
+	// a scheduled pod that is still starting can already run the relay
+	if ph := pod.Status.Phase; ph != corev1.PodRunning && (ph != corev1.PodPending || pod.Spec.NodeName == "") {
+		return 0, fmt.Errorf("pod %s is %s, not Running", podName, ph)
 	}
 	if port, name, ok := RunningRelay(pod, in.Image); ok {
 		in.Log.Info("reusing relay", "container", name, "port", port)
@@ -63,7 +72,11 @@ func (in *Injector) Ensure(ctx context.Context, podName string) (int, error) {
 		if err := in.add(ctx, podName, RelayContainer(name, in.Image, port, in.IdleExit)); err != nil {
 			return 0, fmt.Errorf("adding ephemeral container (needs patch on pods/ephemeralcontainers): %w", err)
 		}
-		err := in.waitRunning(ctx, podName, name)
+		var up func(context.Context) error
+		if probe != nil {
+			up = func(ctx context.Context) error { return probe(ctx, port) }
+		}
+		err := in.waitRunning(ctx, podName, name, up)
 		if err == nil {
 			return port, nil
 		}
@@ -87,9 +100,23 @@ func (in *Injector) add(ctx context.Context, podName string, c corev1.EphemeralC
 	})
 }
 
-func (in *Injector) waitRunning(ctx context.Context, podName, name string) error {
+func (in *Injector) waitRunning(ctx context.Context, podName, name string, up func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(ctx, in.Timeout)
 	defer cancel()
+	answered := make(chan struct{})
+	if up != nil {
+		go func() {
+			for up(ctx) != nil {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(probeEvery):
+				}
+			}
+			close(answered)
+			cancel()
+		}()
+	}
 	_, err := watchtools.UntilWithSync(ctx, PodListWatch(in.Pods, podName, ""), &corev1.Pod{}, nil, func(e watch.Event) (bool, error) {
 		pod, ok := e.Object.(*corev1.Pod)
 		if !ok || pod.Name != podName {
@@ -100,6 +127,11 @@ func (in *Injector) waitRunning(ctx context.Context, podName, name string) error
 		}
 		return containerState(pod, name)
 	})
+	select {
+	case <-answered:
+		return nil
+	default:
+	}
 	if wait.Interrupted(err) || errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf("relay container %s not running after %s", name, in.Timeout)
 	}

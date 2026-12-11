@@ -17,6 +17,8 @@ jobs:
           go-version-file: go.mod
       - run: go vet ./...
       - run: go test -race ./...
+      # the memory budget test skips under the race detector
+      - run: go test ./internal/forward/
 
   e2e:
     runs-on: ubuntu-latest

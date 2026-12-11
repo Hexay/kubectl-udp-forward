@@ -14,7 +14,8 @@ spec:
     pods/portforward connection, one stream per local UDP peer, with
     datagram boundaries preserved. Targets can be pods, workloads or
     services; for workloads and services it keeps a standby relay in a
-    second pod and follows rolling updates.
+    second pod and follows rolling updates. It can also forward TCP ports
+    through the same relay, and reach other hosts as seen from the pod.
   caveats: |
     Adds an ephemeral container (ghcr.io/hexay/kubectl-udp-forward) to the
     target pod. Ephemeral containers cannot be removed: the relay exits once

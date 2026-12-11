@@ -38,7 +38,7 @@ end = time.monotonic() - start
 ends = [0, *replies, end]
 gap = max(b - a for a, b in zip(ends, ends[1:]))
 after = [t for t in replies if switched_at is not None and t > switched_at]
-print(f"follow: {len(replies)}/{seq} replies, longest gap {gap:.1f} s, switch at {switched_at or 0:.1f} s, {len(after)} after it")
+print(f"follow: {len(replies)}/{seq} replies, longest gap {gap:.2f} s, switch at {switched_at or 0:.1f} s, {len(after)} after it")
 if switched_at is None:
     sys.exit(f"FAIL follow: forwarder never switched pods within {limit:.0f} s")
 # one datagram per ~55 ms: a healthy 5 s answers ~90

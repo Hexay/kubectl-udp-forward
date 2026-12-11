@@ -2,6 +2,7 @@ package kube
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,10 +18,13 @@ import (
 	"k8s.io/client-go/transport/spdy"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	"k8s.io/streaming/pkg/httpstream"
+
+	"github.com/Hexay/kubectl-udp-forward/internal/frame"
 )
 
-// PodStreams opens port-forward streams to one TCP port of a pod over a shared
-// connection, redialling it if it drops. Streams are opened exactly as
+// PodStreams opens port-forward streams to the relay's TCP port in a pod over
+// a shared connection, redialling it if it drops. Port is set once the relay
+// is known to be up. Streams are opened exactly as
 // kubectl port-forward opens them (client-go handleConnection).
 type PodStreams struct {
 	Config *rest.Config
@@ -46,14 +50,16 @@ func (p *PodStreams) Close() {
 }
 
 // Open implements forward.Opener.
-func (p *PodStreams) Open(ctx context.Context) (io.ReadWriteCloser, error) {
+func (p *PodStreams) Open(context.Context) (io.ReadWriteCloser, error) { return p.open(p.Port) }
+
+func (p *PodStreams) open(port int) (io.ReadWriteCloser, error) {
 	conn, err := p.connection()
 	if err != nil {
 		return nil, err
 	}
 	headers := http.Header{}
 	headers.Set(corev1.StreamType, corev1.StreamTypeError)
-	headers.Set(corev1.PortHeader, strconv.Itoa(p.Port))
+	headers.Set(corev1.PortHeader, strconv.Itoa(port))
 	headers.Set(corev1.PortForwardRequestIDHeader, strconv.Itoa(int(p.nextID.Add(1))))
 	errStream, err := conn.CreateStream(headers)
 	if err != nil {
@@ -73,6 +79,36 @@ func (p *PodStreams) Open(ctx context.Context) (io.ReadWriteCloser, error) {
 		return nil, fmt.Errorf("creating data stream: %w", err)
 	}
 	return &podStream{conn: conn, data: data, errs: errStream, remoteErr: remoteErr}, nil
+}
+
+// pingTimeout bounds one Ping; a relay that is up answers in milliseconds.
+const pingTimeout = 2 * time.Second
+
+// Ping reports whether a relay answers on the pod's loopback TCP port. It is
+// the fastest way to learn that a just-injected relay is up: the container
+// status in the API lags the container by seconds.
+func (p *PodStreams) Ping(ctx context.Context, port int) error {
+	stream, err := p.open(port)
+	if err != nil {
+		return err
+	}
+	defer stream.Close()
+	done := make(chan error, 1)
+	go func() {
+		if err := frame.WritePing(stream); err != nil {
+			done <- err
+			return
+		}
+		done <- frame.ReadStatus(stream)
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(pingTimeout):
+		return errors.New("relay did not answer")
+	}
 }
 
 func (p *PodStreams) connection() (httpstream.Connection, error) {
@@ -148,6 +184,9 @@ func (s *podStream) Read(b []byte) (int, error) {
 	}
 	return n, err
 }
+
+// CloseWrite half-closes the flow: the relay sees EOF and can still answer.
+func (s *podStream) CloseWrite() error { return s.data.Close() }
 
 func (s *podStream) Close() error {
 	s.closeOnce.Do(func() {

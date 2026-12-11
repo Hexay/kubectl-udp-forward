@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"os/signal"
+	"runtime"
 	"runtime/pprof"
 	"syscall"
 
@@ -16,6 +17,7 @@ func main() {
 	stopProfile := startProfile(os.Getenv("UDPF_CPUPROFILE"))
 	err := cli.NewRootCmd().ExecuteContext(ctx)
 	stopProfile()
+	writeHeapProfile(os.Getenv("UDPF_MEMPROFILE"))
 	if err != nil {
 		os.Exit(1)
 	}
@@ -39,4 +41,19 @@ func startProfile(path string) func() {
 		pprof.StopCPUProfile()
 		f.Close()
 	}
+}
+
+// writeHeapProfile writes live and cumulative allocations to path at exit;
+// used by e2e/bench-cluster.sh. Empty path does nothing.
+func writeHeapProfile(path string) {
+	if path == "" {
+		return
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	runtime.GC()
+	pprof.Lookup("allocs").WriteTo(f, 0)
 }

@@ -209,8 +209,9 @@ func (f *follower) Run(ctx context.Context) error {
 	}
 }
 
-// reconcile promotes the standby when the current relay is lost or its pod
-// unready, and keeps one standby warming or ready. It reports whether the
+// reconcile promotes the standby when the current relay is lost, its pod is
+// unready, or the standby's pod is ready on a newer revision, and keeps one
+// standby warming or ready. It reports whether the
 // current relay is lost with nothing to take over yet.
 func (f *follower) reconcile(ctx context.Context, pods []*corev1.Pod) (bool, error) {
 	byName := make(map[string]*corev1.Pod, len(pods))
@@ -228,7 +229,8 @@ func (f *follower) reconcile(ctx context.Context, pods []*corev1.Pod) (bool, err
 	// a pinned pod serves whether or not it is ready, as with kubectl
 	usable := func(p *corev1.Pod) bool { return ready(p) || (f.selector == "" && alive(p)) }
 
-	if sb := f.standby; sb != nil && (lost || unready) && !sb.dead.Load() && usable(byName[sb.pod]) {
+	if sb := f.standby; sb != nil && !sb.dead.Load() && usable(byName[sb.pod]) &&
+		(lost || unready || supersedes(byName[sb.pod], p)) {
 		f.standby = nil
 		f.swap(sb)
 		f.notify(sb.pod)

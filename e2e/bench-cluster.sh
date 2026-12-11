@@ -63,13 +63,13 @@ run() {
   printf '%-5s %-6s %-6s %9s %8.1f %6.2f %7s %7s %s\n' "$size" "$peers" "$window" "$pps" "$mbps" "$loss" "$p50" "$p99" "$cpu"
 }
 
-# profile: Go CPU profile of the plugin (a fresh forwarder; the relay is
+# profile: Go CPU and allocation profiles of the plugin (a fresh forwarder; the relay is
 # reused) and perf of the relay, under the 1400-byte load.
 profile() {
   kill "$fwd"
   wait "$fwd" 2>/dev/null || true
-  local prof=$here/bin/plugin.pprof
-  UDPF_CPUPROFILE=$prof start_forward "$log" "${fwd_args[@]}"
+  local prof=$here/bin/plugin.pprof mem=$here/bin/plugin.mem.pprof
+  UDPF_CPUPROFILE=$prof UDPF_MEMPROFILE=$mem start_forward "$log" "${fwd_args[@]}"
   # root-owned dir: fs.protected_regular stops root opening a user's file in /tmp
   local dir
   dir=$(sudo mktemp -d)
@@ -77,10 +77,15 @@ profile() {
   local load=$!
   sudo perf record -q -F 1999 -g -o "$dir/perf.data" -p "${pid[relay]}" -- sleep 9
   wait "$load"
+  echo "plugin RSS after load: $(rss "$fwd") KiB"
   kill "$fwd"
   wait "$fwd" 2>/dev/null || true
   echo "== plugin: cumulative (Go)"
   go tool pprof -top -cum -nodecount=40 "$bin/kubectl-udp_forward" "$prof" 2>/dev/null | tail -n +6 | cut -c1-140
+  echo "== plugin: allocated bytes, whole run (Go)"
+  go tool pprof -sample_index=alloc_space -top -cum -nodecount=45 "$bin/kubectl-udp_forward" "$mem" 2>/dev/null | tail -n +5 | cut -c1-140
+  echo "== plugin: live heap at exit (Go)"
+  go tool pprof -sample_index=inuse_space -top -nodecount=15 "$bin/kubectl-udp_forward" "$mem" 2>/dev/null | tail -n +5 | cut -c1-140
   echo "== relay: self time (perf)"
   sudo perf report -q -i "$dir/perf.data" --no-children --sort dso,sym --stdio -g none 2>/dev/null |
     grep -v '^$' | head -20 | cut -c1-120 || true

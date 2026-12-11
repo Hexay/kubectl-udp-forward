@@ -188,6 +188,34 @@ func TestFollowsReplacementPod(t *testing.T) {
 	eventually(t, "switch to p2", func() bool { return f.currentPod() == "p2" })
 }
 
+// A rollout's new pod gets its relay while still starting, takes over the
+// moment it is ready, and the old pod is never waited on.
+func TestMovesToNewRevisionOnceReady(t *testing.T) {
+	rev := func(p *corev1.Pod, hash string, created int64) *corev1.Pod {
+		p.Labels["pod-template-hash"] = hash
+		p.CreationTimestamp = metav1.NewTime(time.Unix(created, 0))
+		return p
+	}
+	f, cs, r := newFollower(t, "app=echo", rev(readyPod("old", true), "v1", 1))
+	ctx := t.Context()
+	run(t, f, cs)
+
+	starting := rev(readyPod("new", false), "v2", 2)
+	starting.Status.Phase = corev1.PodPending
+	starting.Spec.NodeName = "node"
+	cs.CoreV1().Pods("ns").Create(ctx, starting, metav1.CreateOptions{})
+	eventually(t, "standby in the starting pod", func() bool { return r.count("new") == 1 })
+	if got := f.currentPod(); got != "old" {
+		t.Fatalf("moved to %s before it was ready", got)
+	}
+
+	cs.CoreV1().Pods("ns").Update(ctx, rev(readyPod("new", true), "v2", 2), metav1.UpdateOptions{})
+	eventually(t, "switch to the new revision", func() bool { return f.currentPod() == "new" })
+	if n := r.count("new"); n != 1 {
+		t.Fatalf("%d injections into the new pod, want the standby reused", n)
+	}
+}
+
 func TestReplacesDeadRelayInSamePod(t *testing.T) {
 	f, cs, r := newFollower(t, "", readyPod("p1", true))
 	run(t, f, cs)

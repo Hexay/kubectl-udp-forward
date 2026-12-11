@@ -3,6 +3,7 @@ package forward
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -27,7 +28,7 @@ func startForwarder(t *testing.T, idle time.Duration) (addr net.Addr, opens *ato
 	opens = new(atomic.Int32)
 	f := &Forwarder{
 		Conn:   pc.(*net.UDPConn),
-		Target: frame.Header{Family: frame.FamilyIPv4, Port: port},
+		Target: frame.Header{Proto: frame.UDP, Host: "127.0.0.1", Port: port},
 		Idle:   idle,
 		Log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Open: func(context.Context) (io.ReadWriteCloser, error) {
@@ -84,6 +85,26 @@ func TestTwoPeersKeepBoundariesAndSessions(t *testing.T) {
 	}
 	if got := opens.Load(); got != 2 {
 		t.Fatalf("opened %d streams, want one per peer (2)", got)
+	}
+}
+
+// A burst travels in batches at every hop; none may be lost or reordered.
+func TestBurstArrivesWholeAndInOrder(t *testing.T) {
+	addr, _ := startForwarder(t, time.Minute)
+	c := dial(t, addr)
+	const burst = 200
+	for i := range burst {
+		if _, err := c.Write(fmt.Appendf(nil, "%03d %s", i, bytes.Repeat([]byte{'x'}, i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	buf := make([]byte, 1024)
+	for i := range burst {
+		c.SetReadDeadline(time.Now().Add(3 * time.Second))
+		n, err := c.Read(buf)
+		if want := fmt.Sprintf("%03d ", i); err != nil || n != len(want)+i || string(buf[:len(want)]) != want {
+			t.Fatalf("reply %d: got %d bytes %q, %v", i, n, buf[:min(n, 4)], err)
+		}
 	}
 }
 

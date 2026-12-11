@@ -37,6 +37,14 @@ python3 "$here/e2e/client.py" 15300 | head -1
 echo "PASS reuse: second run reused the running relay"
 stop_forward
 
+start_forward "$log" -n "$ns" pod/echo 15302:5301/tcp 15303:kube-dns.kube-system:53 15303:kube-dns.kube-system:53/tcp 15304:5999 --image "$image" -V
+python3 "$here/e2e/targets_check.py" 15302 15303
+python3 -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x", ("127.0.0.1", 15304))'
+for _ in $(seq 50); do grep -q "nothing is listening on 127.0.0.1:5999/udp" "$log" && break; sleep 0.1; done
+grep -q "nothing is listening on 127.0.0.1:5999/udp" "$log" || { echo "FAIL: no warning for a closed UDP port"; exit 1; }
+echo "PASS unreachable: closed UDP port reported"
+stop_forward
+
 start_forward "$log" -n "$ns" deploy/echo-deploy 15301:5300 --image "$image" -V
 python3 "$here/e2e/follow_check.py" 15301 "$log" 180 &
 check=$!

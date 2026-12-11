@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -59,6 +60,29 @@ func TestContainerState(t *testing.T) {
 	}
 }
 
+// The API's container status lags the container, so an answering relay is
+// enough even while the status still says nothing.
+func TestEnsureTrustsAnAnsweringRelay(t *testing.T) {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "ns"},
+		Spec: corev1.PodSpec{NodeName: "node"}, Status: corev1.PodStatus{Phase: corev1.PodPending}}
+	cs := fake.NewClientset(pod)
+	in := &Injector{Pods: cs.CoreV1().Pods("ns"), Image: img, IdleExit: time.Minute, Timeout: 5 * time.Second,
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	var probes atomic.Int32
+	port, err := in.Ensure(context.Background(), "p", func(_ context.Context, port int) error {
+		if probes.Add(1) < 3 {
+			return errors.New("connection refused")
+		}
+		return nil
+	})
+	if err != nil || port == 0 {
+		t.Fatalf("Ensure: port %d, %v", port, err)
+	}
+	if n := probes.Load(); n != 3 {
+		t.Fatalf("%d probes, want 3", n)
+	}
+}
+
 // TestEnsureInjects drives Ensure against a fake API that marks any new
 // ephemeral container as running, and checks the spec it submitted.
 func TestEnsureInjects(t *testing.T) {
@@ -77,7 +101,7 @@ func TestEnsureInjects(t *testing.T) {
 	})
 	in := &Injector{Pods: cs.CoreV1().Pods("ns"), Image: img, IdleExit: time.Minute, Timeout: 5 * time.Second,
 		Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	port, err := in.Ensure(context.Background(), "p")
+	port, err := in.Ensure(context.Background(), "p", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +113,7 @@ func TestEnsureInjects(t *testing.T) {
 	if !*sc.RunAsNonRoot || *sc.AllowPrivilegeEscalation || sc.Capabilities.Drop[0] != "ALL" {
 		t.Fatalf("security context not restricted: %+v", sc)
 	}
-	if again, err := in.Ensure(context.Background(), "p"); err != nil || again != port {
+	if again, err := in.Ensure(context.Background(), "p", nil); err != nil || again != port {
 		t.Fatalf("second Ensure: %d %v, want reuse of %d", again, err, port)
 	}
 }

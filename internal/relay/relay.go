@@ -1,18 +1,14 @@
-// Package relay runs inside the target pod's network namespace and turns framed
-// TCP flows into UDP traffic to a loopback port.
+// Package relay runs inside the target pod's network namespace and dials each
+// flow's UDP or TCP target from there.
 package relay
 
 import (
 	"context"
 	"errors"
-	"io"
 	"log/slog"
 	"net"
 	"sync"
-	"syscall"
 	"time"
-
-	"github.com/Hexay/kubectl-udp-forward/internal/frame"
 )
 
 type Relay struct {
@@ -89,74 +85,4 @@ func (r *Relay) Serve(ctx context.Context) error {
 			mu.Unlock()
 		})
 	}
-}
-
-// Handle relays one framed flow to the loopback UDP port named in its header.
-// It returns nil when either side ends cleanly.
-func Handle(stream io.ReadWriteCloser) error {
-	defer stream.Close()
-	in := frame.NewReader(stream)
-	h, err := in.Header()
-	if errors.Is(err, io.EOF) {
-		return nil // a forwarder's keepalive flow, closed without a header
-	}
-	if err != nil {
-		return err
-	}
-	target := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(h.Port)}
-	network := "udp4"
-	if h.Family == frame.FamilyIPv6 {
-		target.IP, network = net.IPv6loopback, "udp6"
-	}
-	udp, err := net.DialUDP(network, nil, target)
-	if err != nil {
-		return err
-	}
-	defer udp.Close()
-
-	done := make(chan error, 2)
-	go func() { done <- toUDP(in, udp) }()
-	go func() { done <- fromUDP(udp, stream) }()
-	err = <-done
-	stream.Close()
-	udp.Close()
-	<-done
-	if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
-		return nil
-	}
-	return err
-}
-
-func toUDP(in *frame.Reader, udp *net.UDPConn) error {
-	for {
-		p, err := in.Next()
-		if err != nil {
-			return err
-		}
-		if _, err := udp.Write(p); err != nil && !refused(err) {
-			return err
-		}
-	}
-}
-
-func fromUDP(udp *net.UDPConn, stream io.Writer) error {
-	buf := make([]byte, frame.LenSize+frame.MaxDatagram)
-	for {
-		n, err := udp.Read(buf[frame.LenSize:])
-		if refused(err) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if _, err := stream.Write(frame.Encode(buf, n)); err != nil {
-			return err
-		}
-	}
-}
-
-// refused reports the ICMP port-unreachable a connected UDP socket surfaces on
-// the next call; the target may simply not be listening yet, so keep the flow.
-func refused(err error) bool {
-	return errors.Is(err, syscall.ECONNREFUSED)
 }

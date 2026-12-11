@@ -10,10 +10,12 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/Hexay/kubectl-udp-forward/internal/batch"
 	"github.com/Hexay/kubectl-udp-forward/internal/frame"
 )
 
@@ -27,9 +29,12 @@ type Forwarder struct {
 	// Idle closes a session after this long with no datagrams either way.
 	Idle time.Duration
 	Log  *slog.Logger
+
+	warned atomic.Int64
 }
 
 const (
+	unreachableEvery = 10 * time.Second
 	// queueLen bounds datagrams buffered while a session's stream is opening
 	// or slow; beyond it datagrams are dropped, as UDP would.
 	queueLen = 256
@@ -146,27 +151,51 @@ func (f *Forwarder) run(ctx context.Context, s *session, peer netip.AddrPort) er
 	readErr := make(chan error, 1)
 	go func() {
 		in := frame.NewReader(stream)
+		if err := in.Status(); err != nil {
+			readErr <- err
+			return
+		}
+		// replies that arrived together leave in one system call
+		out := batch.NewSender(f.Conn, peer)
 		for {
 			p, err := in.Next()
+			if errors.Is(err, frame.ErrUnreachable) {
+				f.warnUnreachable()
+				continue
+			}
 			if err != nil {
 				readErr <- err
 				return
 			}
 			s.touch()
-			if _, err := f.Conn.WriteToUDPAddrPort(p, peer); err != nil {
+			out.Add(p)
+			out.Fill(in)
+			if err := out.Flush(); err != nil {
 				readErr <- err
 				return
 			}
 		}
 	}()
-	w := bufio.NewWriterSize(stream, writeBuf)
+	// a writer is held only while frames are queued, not by idle sessions
+	var w *bufio.Writer
+	defer func() {
+		if w != nil {
+			putWriter(w)
+		}
+	}()
 	for {
 		select {
 		case sl := <-s.out:
+			if w == nil {
+				w = writers.Get().(*bufio.Writer)
+				w.Reset(stream)
+			}
 			_, err := w.Write(sl.frame())
 			putSlab(sl)
 			if err == nil && len(s.out) == 0 {
 				err = w.Flush()
+				putWriter(w)
+				w = nil
 			}
 			if err != nil {
 				return err
@@ -177,6 +206,25 @@ func (f *Forwarder) run(ctx context.Context, s *session, peer netip.AddrPort) er
 			return nil
 		}
 	}
+}
+
+// warnUnreachable tells the user the target port is closed, which UDP would
+// otherwise hide as silence. One warning per unreachableEvery, not per datagram.
+func (f *Forwarder) warnUnreachable() {
+	now := time.Now().UnixNano()
+	last := f.warned.Load()
+	if now-last < int64(unreachableEvery) || !f.warned.CompareAndSwap(last, now) {
+		return
+	}
+	addr := net.JoinHostPort(f.Target.Host, strconv.Itoa(int(f.Target.Port)))
+	f.Log.Warn("nothing is listening on " + addr + "/udp as seen from the pod (port unreachable)")
+}
+
+var writers = sync.Pool{New: func() any { return bufio.NewWriterSize(nil, writeBuf) }}
+
+func putWriter(w *bufio.Writer) {
+	w.Reset(nil)
+	writers.Put(w)
 }
 
 func drain(c chan *slab) {

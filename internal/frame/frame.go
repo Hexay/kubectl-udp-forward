@@ -1,11 +1,12 @@
 // Package frame is the wire format between the client and the in-pod relay.
 //
-// One TCP stream carries one UDP flow. The client opens it with a Header, then
-// both directions carry datagrams as a 2-byte big-endian length plus payload.
+// One stream carries one flow. The client opens it with a Header and the relay
+// answers with a status once it has dialled the target (at once for a Ping). A UDP flow then carries
+// datagrams both ways as a 2-byte big-endian length plus payload; a TCP flow
+// carries raw bytes.
 package frame
 
 import (
-	"bufio"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -13,49 +14,136 @@ import (
 )
 
 const (
-	Version     = 1
-	MaxDatagram = 65535
+	Version = 2
+	// MaxDatagram is the largest UDP payload (IPv6 without jumbograms), which
+	// leaves the lengths above it free for control frames.
+	MaxDatagram = 65527
 	// LenSize is the frame prefix; senders read UDP into buf[LenSize:] and
 	// call Encode, so a frame is built without copying the payload.
 	LenSize = 2
 
-	FamilyIPv4 byte = 4
-	FamilyIPv6 byte = 6
+	controlLen      = 0xFFFF
+	ctrlUnreachable = 1
 
-	readBufSize = 32 << 10
+	statusOK, statusErr = 0, 1
 )
 
-// Header selects the loopback UDP port the relay dials inside the pod.
+type Proto byte
+
+const (
+	UDP Proto = 1
+	TCP Proto = 2
+	// Ping asks only for the status answer; the relay then holds the flow
+	// open. It has no target.
+	Ping Proto = 3
+)
+
+func (p Proto) String() string {
+	if p == TCP {
+		return "tcp"
+	}
+	return "udp"
+}
+
+// Header names what the relay dials from inside the pod.
 type Header struct {
-	Family byte
-	Port   uint16
+	Proto Proto
+	Host  string
+	Port  uint16
+}
+
+// ErrUnreachable is returned by Reader.Next when the relay reports that the
+// UDP target answered with ICMP port unreachable. The flow stays usable.
+var ErrUnreachable = errors.New("port unreachable")
+
+// Unreachable is the control frame the relay sends for ErrUnreachable.
+var Unreachable = []byte{0xFF, 0xFF, ctrlUnreachable}
+
+func WritePing(w io.Writer) error {
+	_, err := w.Write([]byte{Version, byte(Ping), 0, 0, 0})
+	return err
 }
 
 func WriteHeader(w io.Writer, h Header) error {
-	var b [4]byte
-	b[0] = Version
-	b[1] = h.Family
-	binary.BigEndian.PutUint16(b[2:], h.Port)
-	_, err := w.Write(b[:])
+	if len(h.Host) == 0 || len(h.Host) > 255 {
+		return fmt.Errorf("host %q must be 1 to 255 bytes", h.Host)
+	}
+	b := make([]byte, 0, 5+len(h.Host))
+	b = append(b, Version, byte(h.Proto))
+	b = binary.BigEndian.AppendUint16(b, h.Port)
+	b = append(b, byte(len(h.Host)))
+	b = append(b, h.Host...)
+	_, err := w.Write(b)
 	return err
 }
 
 func ReadHeader(r io.Reader) (Header, error) {
-	var b [4]byte
-	if _, err := io.ReadFull(r, b[:]); err != nil {
+	var b [5]byte
+	if _, err := io.ReadFull(r, b[:1]); err != nil {
 		return Header{}, err
 	}
 	if b[0] != Version {
 		return Header{}, fmt.Errorf("unsupported frame version %d", b[0])
 	}
-	h := Header{Family: b[1], Port: binary.BigEndian.Uint16(b[2:])}
-	if h.Family != FamilyIPv4 && h.Family != FamilyIPv6 {
-		return Header{}, fmt.Errorf("unsupported address family %d", h.Family)
+	if _, err := io.ReadFull(r, b[1:]); err != nil {
+		return Header{}, unexpected(err)
+	}
+	h := Header{Proto: Proto(b[1]), Port: binary.BigEndian.Uint16(b[2:])}
+	if h.Proto == Ping {
+		return h, nil
+	}
+	if h.Proto != UDP && h.Proto != TCP {
+		return Header{}, fmt.Errorf("unsupported protocol %d", b[1])
 	}
 	if h.Port == 0 {
 		return Header{}, errors.New("port 0 is not forwardable")
 	}
+	if b[4] == 0 {
+		return Header{}, errors.New("empty host")
+	}
+	host := make([]byte, b[4])
+	if _, err := io.ReadFull(r, host); err != nil {
+		return Header{}, unexpected(err)
+	}
+	h.Host = string(host)
 	return h, nil
+}
+
+// WriteStatus is the relay's answer to a Header: nil once the target is
+// dialled, or why it could not be.
+func WriteStatus(w io.Writer, dialErr error) error {
+	if dialErr == nil {
+		_, err := w.Write([]byte{statusOK})
+		return err
+	}
+	msg := dialErr.Error()
+	msg = msg[:min(len(msg), 1024)]
+	b := binary.BigEndian.AppendUint16([]byte{statusErr}, uint16(len(msg)))
+	_, err := w.Write(append(b, msg...))
+	return err
+}
+
+// RemoteError is a dial failure reported by the relay.
+type RemoteError string
+
+func (e RemoteError) Error() string { return string(e) }
+
+func ReadStatus(r io.Reader) error {
+	var b [3]byte
+	if _, err := io.ReadFull(r, b[:1]); err != nil {
+		return err
+	}
+	if b[0] == statusOK {
+		return nil
+	}
+	if _, err := io.ReadFull(r, b[1:]); err != nil {
+		return unexpected(err)
+	}
+	msg := make([]byte, binary.BigEndian.Uint16(b[1:]))
+	if _, err := io.ReadFull(r, msg); err != nil {
+		return unexpected(err)
+	}
+	return RemoteError(msg)
 }
 
 // Encode writes the length prefix for an n-byte payload already placed at
@@ -63,56 +151,4 @@ func ReadHeader(r io.Reader) (Header, error) {
 func Encode(buf []byte, n int) []byte {
 	binary.BigEndian.PutUint16(buf, uint16(n))
 	return buf[:LenSize+n]
-}
-
-// Reader yields datagrams from a framed stream without copying them when they
-// fit its buffer.
-type Reader struct {
-	br  *bufio.Reader
-	big []byte
-}
-
-// NewReader wraps r. The Reader must see the stream from after the Header:
-// read the Header through the Reader itself or before wrapping.
-func NewReader(r io.Reader) *Reader {
-	return &Reader{br: bufio.NewReaderSize(r, readBufSize)}
-}
-
-// Header reads the stream header through the Reader's buffer.
-func (r *Reader) Header() (Header, error) { return ReadHeader(r.br) }
-
-// Next returns the next datagram. The slice is valid until the next call.
-// A stream that ends between frames returns io.EOF.
-func (r *Reader) Next() ([]byte, error) {
-	l, err := r.br.Peek(LenSize)
-	if err != nil {
-		if errors.Is(err, io.EOF) && len(l) > 0 {
-			err = io.ErrUnexpectedEOF
-		}
-		return nil, err
-	}
-	n := int(binary.BigEndian.Uint16(l))
-	r.br.Discard(LenSize)
-	if n <= r.br.Size() {
-		p, err := r.br.Peek(n)
-		if err != nil {
-			return nil, unexpected(err)
-		}
-		r.br.Discard(n)
-		return p, nil
-	}
-	if r.big == nil {
-		r.big = make([]byte, MaxDatagram)
-	}
-	if _, err := io.ReadFull(r.br, r.big[:n]); err != nil {
-		return nil, unexpected(err)
-	}
-	return r.big[:n], nil
-}
-
-func unexpected(err error) error {
-	if errors.Is(err, io.EOF) {
-		return io.ErrUnexpectedEOF
-	}
-	return err
 }

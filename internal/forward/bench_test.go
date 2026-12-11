@@ -46,7 +46,7 @@ func benchPath(b *testing.B, size, peers int) {
 	}
 	f := &Forwarder{
 		Conn:   pc.(*net.UDPConn),
-		Target: frame.Header{Family: frame.FamilyIPv4, Port: echo},
+		Target: frame.Header{Proto: frame.UDP, Host: "127.0.0.1", Port: echo},
 		Idle:   time.Minute,
 		Log:    quiet,
 		Open: func(context.Context) (io.ReadWriteCloser, error) {
