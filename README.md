@@ -141,7 +141,9 @@ A rollout loses nothing when the new pod takes longer to become ready than
 its relay takes to start. A pod that
 is ready at once, with no readiness probe, can be up before its relay; if the
 old pod's server also exits immediately on SIGTERM, datagrams sent in that
-window are lost. `e2e/bench-follow.sh` measures this worst case.
+window are lost. `e2e/bench-follow.sh` measures this worst case: on a GitHub
+Actions runner the gap was 0.15 to 0.2 s per restart, and on a node under
+heavy I/O load it reached a few seconds.
 
 A pod target is not followed: like `kubectl port-forward`, the command exits
 when the pod goes away.
