@@ -41,11 +41,14 @@ spec:
           while True:
               data, peer = s.recvfrom(65535)
               s.sendto(data, peer)
+      ports:
+        - {name: echo, containerPort: 5300, protocol: UDP}
       securityContext:
         allowPrivilegeEscalation: false
         capabilities: {drop: [ALL]}
 ---
-# The same server as a Deployment, for the rolling-update (follow) checks.
+# The same server as a Deployment, for the rolling-update (follow) checks. It
+# listens on every address, so a relay pod can reach it by pod IP too.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -78,10 +81,10 @@ spec:
                       while data := self.request.recv(65536):
                           self.request.sendall(data)
               socketserver.ThreadingTCPServer.allow_reuse_address = True
-              tcp = socketserver.ThreadingTCPServer(("127.0.0.1", 5301), Echo)
+              tcp = socketserver.ThreadingTCPServer(("0.0.0.0", 5301), Echo)
               threading.Thread(target=tcp.serve_forever, daemon=True).start()
               s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-              s.bind(("127.0.0.1", 5300))
+              s.bind(("0.0.0.0", 5300))
               while True:
                   data, peer = s.recvfrom(65535)
                   s.sendto(data, peer)

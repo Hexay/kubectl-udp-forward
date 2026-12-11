@@ -18,6 +18,8 @@ type bound struct {
 	udp    *net.UDPConn
 	tcp    net.Listener
 	target frame.Header
+	// ownPort: the target is one of the pod's own ports, not another host
+	ownPort bool
 }
 
 func (b bound) Close() {
@@ -29,11 +31,15 @@ func (b bound) Close() {
 	}
 }
 
-func (b bound) server(open forward.Opener, idle time.Duration, log *slog.Logger) func(context.Context) error {
-	if b.tcp != nil {
-		return (&forward.TCPForwarder{Listener: b.tcp, Open: open, Target: b.target, Log: log}).Serve
+func (b bound) server(fol *follower, idle time.Duration, log *slog.Logger) func(context.Context) error {
+	var host func() string
+	if b.ownPort && fol.hostOf != nil {
+		host = fol.podHost
 	}
-	return (&forward.Forwarder{Conn: b.udp, Open: open, Target: b.target, Idle: idle, Log: log}).Serve
+	if b.tcp != nil {
+		return (&forward.TCPForwarder{Listener: b.tcp, Open: fol.Open, Target: b.target, PodHost: host, Log: log}).Serve
+	}
+	return (&forward.Forwarder{Conn: b.udp, Open: fol.Open, Target: b.target, PodHost: host, Idle: idle, Log: log}).Serve
 }
 
 // listen binds every forward on every address. loopback is the pod-side host
@@ -59,7 +65,7 @@ func listen(out io.Writer, addresses []string, ports []portSpec, loopback string
 				return nil, fmt.Errorf("listening on %s: %w", addr, err)
 			}
 			local = port
-			b.target = target
+			b.target, b.ownPort = target, p.Host == ""
 			all = append(all, b)
 			fmt.Fprintf(out, "Forwarding from %s -> %s\n", net.JoinHostPort(addr, strconv.Itoa(port)), p.remote())
 		}

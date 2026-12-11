@@ -17,6 +17,7 @@ type TCPForwarder struct {
 	Listener net.Listener
 	Open     Opener
 	Target   frame.Header
+	PodHost  func() string
 	Log      *slog.Logger
 }
 
@@ -56,7 +57,7 @@ func (f *TCPForwarder) handle(ctx context.Context, c net.Conn) error {
 	})
 	defer stop()
 
-	if err := frame.WriteHeader(stream, f.Target); err != nil {
+	if err := frame.WriteHeader(stream, resolve(f.Target, f.PodHost)); err != nil {
 		return err
 	}
 	in := frame.NewReader(stream)

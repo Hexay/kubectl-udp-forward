@@ -22,10 +22,23 @@ import (
 // Opener opens a new stream to the relay; one call per UDP session.
 type Opener func(ctx context.Context) (io.ReadWriteCloser, error)
 
+// resolve is target with its host replaced by podHost's, when that is set and
+// knows one: a relay outside the pod reaches the pod's ports by address.
+func resolve(target frame.Header, podHost func() string) frame.Header {
+	if podHost != nil {
+		if h := podHost(); h != "" {
+			target.Host = h
+		}
+	}
+	return target
+}
+
 type Forwarder struct {
 	Conn   *net.UDPConn
 	Open   Opener
 	Target frame.Header
+	// PodHost, optional: see resolve.
+	PodHost func() string
 	// Idle closes a session after this long with no datagrams either way.
 	Idle time.Duration
 	Log  *slog.Logger
@@ -145,7 +158,7 @@ func (f *Forwarder) run(ctx context.Context, s *session, peer netip.AddrPort) er
 	stop := context.AfterFunc(ctx, func() { stream.Close() })
 	defer stop()
 
-	if err := frame.WriteHeader(stream, f.Target); err != nil {
+	if err := frame.WriteHeader(stream, resolve(f.Target, f.PodHost)); err != nil {
 		return err
 	}
 	readErr := make(chan error, 1)
@@ -216,7 +229,8 @@ func (f *Forwarder) warnUnreachable() {
 	if now-last < int64(unreachableEvery) || !f.warned.CompareAndSwap(last, now) {
 		return
 	}
-	addr := net.JoinHostPort(f.Target.Host, strconv.Itoa(int(f.Target.Port)))
+	target := resolve(f.Target, f.PodHost)
+	addr := net.JoinHostPort(target.Host, strconv.Itoa(int(target.Port)))
 	f.Log.Warn("nothing is listening on " + addr + "/udp as seen from the pod (port unreachable)")
 }
 

@@ -30,18 +30,67 @@ func TestParsePort(t *testing.T) {
 	}
 	for in, want := range ok {
 		got, err := parsePort(in)
-		if err != nil || got != want {
+		if err != nil || got.portSpec != want || got.name != "" {
 			t.Errorf("%q: got %+v %v, want %+v", in, got, err, want)
 		}
 	}
 	bad := []string{
-		"", "0", "53:0", "dns", "70000", "1:2:3", "-1", "53/sctp", "53/",
+		"", "0", "53:0", "Dns", "kube-dns:dns", "a-very-long-port-name", "70000", "1:2:3", "-1", "53/sctp", "53/",
 		"host:", "fd00::10:53", "[nope]:53", "5353:[fd00::10:53", "a b:53", "x:host:53",
 	}
 	for _, in := range bad {
 		if got, err := parsePort(in); err == nil {
 			t.Errorf("%q: expected error, got %+v", in, got)
 		}
+	}
+}
+
+func TestNamedPorts(t *testing.T) {
+	args := func(in ...string) []portArg {
+		var out []portArg
+		for _, s := range in {
+			p, err := parsePort(s)
+			if err != nil {
+				t.Fatalf("%q: %v", s, err)
+			}
+			out = append(out, p)
+		}
+		return out
+	}
+	pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Ports: []corev1.ContainerPort{
+		{Name: "dns-tcp", ContainerPort: 5300, Protocol: corev1.ProtocolTCP},
+		{Name: "dns", ContainerPort: 5353, Protocol: corev1.ProtocolUDP},
+		{Name: "http", ContainerPort: 8080},
+	}}}}}
+	got, err := resolveNames(args("dns", ":dns-tcp/tcp", "9000:http", "53"), nil, pod)
+	want := []portSpec{
+		{5353, "", 5353, frame.UDP},
+		{0, "", 5300, frame.TCP},
+		{9000, "", 8080, frame.UDP},
+		{53, "", 53, frame.UDP},
+	}
+	if err != nil || len(got) != len(want) {
+		t.Fatalf("got %+v %v", got, err)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("pod port %d: got %+v, want %+v", i, got[i], want[i])
+		}
+	}
+	if _, err := resolveNames(args("metrics"), nil, pod); err == nil {
+		t.Error("unknown name: expected error")
+	}
+
+	svc := &corev1.Service{Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{
+		{Name: "dns", Port: 53, Protocol: corev1.ProtocolUDP, TargetPort: intstr.FromString("dns")},
+	}}}
+	got, err = resolveNames(args("dns"), svc, pod)
+	if err != nil || got[0] != (portSpec{53, "", 53, frame.UDP}) {
+		t.Fatalf("service name: got %+v %v", got, err)
+	}
+	got, err = translateServicePorts(got, svc, pod, func(string) {})
+	if err != nil || got[0] != (portSpec{53, "", 5353, frame.UDP}) {
+		t.Fatalf("service target: got %+v %v", got, err)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/kubectl/pkg/util"
 
 	"github.com/Hexay/kubectl-udp-forward/internal/frame"
@@ -30,10 +31,10 @@ func (p portSpec) remote() string {
 
 // parsePort accepts [LOCAL:][HOST:]REMOTE[/udp|/tcp]. LOCAL may be empty for a
 // random local port and defaults to REMOTE. HOST is a name or IP reached from
-// the pod, with IPv6 in brackets.
-func parsePort(s string) (portSpec, error) {
+// the pod, with IPv6 in brackets. Without HOST, REMOTE may be a port name.
+func parsePort(s string) (portArg, error) {
 	spec, proto, hasProto := strings.Cut(s, "/")
-	p := portSpec{Proto: frame.UDP}
+	p := portArg{portSpec: portSpec{Proto: frame.UDP}}
 	switch proto = strings.ToLower(proto); {
 	case !hasProto, proto == "udp":
 	case proto == "tcp":
@@ -43,10 +44,17 @@ func parsePort(s string) (portSpec, error) {
 	}
 	local, host, remote := splitSpec(spec)
 	var err error
-	if p.Remote, err = parseNum(remote, false); err != nil {
-		return p, fmt.Errorf("remote port in %q: %w", s, err)
+	switch named := !isDigits(remote) && len(validation.IsValidPortName(remote)) == 0; {
+	case named && host != "":
+		return p, fmt.Errorf("remote port in %q: a port name works only for the target's own ports, not with a host", s)
+	case named:
+		p.name, p.localIsRemote = remote, local == remote
+	default:
+		if p.Remote, err = parseNum(remote, false); err != nil {
+			return p, fmt.Errorf("remote port in %q: %w", s, err)
+		}
 	}
-	if local != "" {
+	if local != "" && !p.localIsRemote {
 		if p.Local, err = parseNum(local, true); err != nil {
 			return p, fmt.Errorf("local port in %q: %w", s, err)
 		}
@@ -99,7 +107,7 @@ func parseHost(s string) (string, error) {
 func parseNum(s string, zeroOK bool) (uint16, error) {
 	n, err := strconv.ParseUint(s, 10, 16)
 	if err != nil {
-		return 0, fmt.Errorf("%q is not a port number", s)
+		return 0, fmt.Errorf("%q is not a port number or name", s)
 	}
 	if n == 0 && !zeroOK {
 		return 0, fmt.Errorf("port 0 is not forwardable")

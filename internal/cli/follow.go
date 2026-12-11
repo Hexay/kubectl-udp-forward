@@ -56,6 +56,9 @@ type follower struct {
 	// revisions are unrelated.
 	rollouts bool
 	connect  func(ctx context.Context, pod string) (streamOpener, error)
+	// hostOf, when set, is where a pod's own ports are reached from its
+	// relay; nil means the relay shares the pod's loopback.
+	hostOf func(pod string) string
 	timeout  time.Duration
 	log      *slog.Logger
 	notify   func(pod string)
@@ -96,6 +99,14 @@ func (f *follower) Open(ctx context.Context) (io.ReadWriteCloser, error) {
 		return nil, errSwitching
 	}
 	return cur.opener.Open(ctx)
+}
+
+// podHost is hostOf for the pod now in use.
+func (f *follower) podHost() string {
+	if cur := f.current(); cur != nil {
+		return f.hostOf(cur.pod)
+	}
+	return ""
 }
 
 func (f *follower) Close() { f.swap(nil) }

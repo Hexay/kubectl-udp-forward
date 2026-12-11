@@ -33,10 +33,15 @@ kubectl udp-forward deploy/app 5353:kube-dns.kube-system:53
   during a switch are closed.
 - **Other hosts through the pod.** `LOCAL:HOST:PORT` sends to a service name or
   IP as seen from the pod, using its DNS and network identity.
+- **Any runtime with `--relay-pod`.** For gVisor, Kata, Windows and static
+  pods, or when you may not add ephemeral containers, the relay runs in its
+  own short-lived pod and reaches the target by pod IP.
+- **Several targets at once.** `-f targets.txt` forwards to any number of
+  pods, workloads and services across namespaces from one command.
 - **Pod Security `restricted` compatible.** The relay runs as non-root with no
   capabilities and a read-only root filesystem.
-- **No new pods.** Nothing is scheduled. Only `pods/ephemeralcontainers` and
-  `pods/portforward` access is needed.
+- **No new pods by default.** Nothing is scheduled. Only
+  `pods/ephemeralcontainers` and `pods/portforward` access is needed.
 - **kubectl-compatible.** It takes the same resource arguments, port syntax,
   kubeconfig flags and WebSocket/SPDY transport as `kubectl port-forward`.
 
@@ -67,12 +72,14 @@ kubectl udp-forward TYPE/NAME [LOCAL_PORT:][HOST:]REMOTE_PORT[/tcp] [...] [flags
 or a service. Ports follow `kubectl port-forward`: `8125` maps a port to itself,
 `5353:53` maps local 5353 to remote 53, and `:7777` picks a free local port.
 For a service, `REMOTE_PORT` is the service port and is translated to the
-target port.
+target port. `REMOTE_PORT` may also be a port name: a service port name for a
+service, otherwise a container port name in the pod.
 
 | Port argument | Forwards |
 | --- | --- |
 | `5353:53` | local UDP 5353 to UDP 53 on the pod's loopback |
 | `5353:53/tcp` | the same over TCP |
+| `5353:dns` | local UDP 5353 to the port named `dns` |
 | `5353:10.0.0.10:53` | local UDP 5353 to `10.0.0.10:53`, sent from the pod |
 | `kube-dns.kube-system:53` | local UDP 53 to that service, resolved in the pod |
 | `5353:[fd00::10]:53/tcp` | an IPv6 host goes in brackets |
@@ -92,10 +99,44 @@ this way.
 | `--pod-running-timeout` | `1m` | How long to wait for a pod and its relay to be running. |
 | `--image` | release image | Relay image to inject. |
 | `--ipv6` | `false` | Reach the pod's `[::1]` instead of `127.0.0.1` (ports without `HOST`). |
+| `-f`, `--file` | | Forward every target listed in a file (see below). |
+| `--relay-pod` | `false` | Run the relay in a separate pod instead of injecting it into the target. |
+| `--relay-pod-patch` | | Strategic merge patch (JSON or YAML) applied to the relay pod. |
+| `--relay-pod-patch-file` | | File holding that patch. |
 | `-V`, `--verbose` | `false` | Log every session. |
 
 All standard kubeconfig flags (`-n`, `--context`, `--kubeconfig`, ...) are
 supported.
+
+### Relay pod
+
+```sh
+kubectl udp-forward --relay-pod deploy/sandboxed 7777
+kubectl udp-forward --relay-pod --relay-pod-patch 'spec: {nodeSelector: {pool: debug}}' svc/game 7777
+```
+
+The relay pod is created in the target's namespace (or the one the patch
+names), follows rolling updates like the injected relay, and is deleted when
+the plugin exits. The patch can set anything on the pod, such as a node
+selector, tolerations, labels or a `runtimeClassName`; the container is named
+`relay`.
+
+### Several targets
+
+`targets.txt` holds one `[-n NAMESPACE] TYPE/NAME PORT...` per line; blank
+lines and lines starting with `#` are ignored:
+
+```
+svc/statsd 8125
+-n kube-system svc/kube-dns 5353:dns 5353:dns-tcp/tcp
+-n game deploy/server :7777
+```
+
+```sh
+kubectl udp-forward -f targets.txt
+```
+
+Every line is forwarded at once, and the command stops if any of them fails.
 
 ## How it works
 
@@ -167,7 +208,9 @@ rules:
     verbs: [create]
 ```
 
-Workload and service targets also need `get` on that resource.
+Workload and service targets also need `get` on that resource. With
+`--relay-pod`, `create` and `delete` on `pods` replace the
+`pods/ephemeralcontainers` rule.
 
 ## Limitations
 
@@ -177,10 +220,14 @@ Workload and service targets also need `get` on that resource.
   air-gapped clusters need it mirrored.
 - Datagrams travel over TCP through the API server, so a lost packet delays
   later ones (head-of-line blocking), as with any port-forward.
-- Not supported: Windows pods, static pods, and sandboxed runtimes such as
-  gVisor and Kata. Under gVisor the runtime's port-forward cannot reach the
-  pod's loopback interface, and plain `kubectl port-forward` to a loopback
-  listener fails the same way.
+- Injection does not work for Windows pods, static pods, or sandboxed
+  runtimes such as gVisor and Kata; use `--relay-pod` for those. Under gVisor
+  the runtime's port-forward cannot reach the pod's loopback interface, and
+  plain `kubectl port-forward` to a loopback listener fails the same way.
+- `--relay-pod` cannot reach listeners bound to `127.0.0.1`, is subject to
+  NetworkPolicies between the relay pod and the target, and leaves the relay
+  pod behind if the plugin is killed without a chance to clean up (it then
+  exits after `--relay-idle-exit` and can be deleted).
 
 ## Performance
 
@@ -198,11 +245,11 @@ between you and the API server.
 ## Alternatives
 
 [krelay](https://github.com/knight42/krelay) runs a separate relay pod and
-sends traffic to the target's pod IP. Choose krelay when no existing pod can
-reach the target, for its SOCKS5 proxy, or on gVisor and Kata. Choose
-`udp-forward` when the service listens on loopback, the namespace enforces
-Pod Security `restricted`, you may port-forward but not create pods, or the
-traffic must come from an existing pod's network identity.
+sends traffic to the target's pod IP, which is what `--relay-pod` does here.
+Choose krelay for its SOCKS5 proxy or for targets with no pod at all (a bare
+host or IP). Choose `udp-forward` when the service listens on loopback, you
+may port-forward but not create pods, or the traffic must come from an
+existing pod's network identity.
 
 ## Development
 
